@@ -560,7 +560,7 @@ wheels = [
 
 [[package]]
 name = "zelos-extension-iec61850"
-version = "0.3.1"
+version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "open61850" },
