@@ -9,6 +9,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -16,7 +17,7 @@ import zelos_sdk
 from open61850.server import MmsServer
 
 from zelos_extension_iec61850.capture import ConfigError
-from zelos_extension_iec61850.mms import ServerConfig
+from zelos_extension_iec61850.mms import Member, Report, ReportEntry, ServerConfig
 from zelos_extension_iec61850.station import MmsStation, Tree, parse_servers
 
 from .test_mms import IND, LD, URCB, serve
@@ -32,6 +33,7 @@ class Recorder:
     def __init__(self) -> None:
         self.schemas: dict[str, list[str]] = {}
         self.rows: list[tuple[str, dict[str, Any]]] = []
+        self.at: list[int] = []
 
     def add_event(self, name: str, fields: list) -> None:
         self.schemas[name] = [f.name for f in fields]
@@ -39,6 +41,7 @@ class Recorder:
     def log_at(self, time_ns: int, name: str, row: dict[str, Any]) -> None:
         assert set(row) <= set(self.schemas[name]), f"{name}: undeclared field in {row}"
         self.rows.append((name, row))
+        self.at.append(time_ns)
 
     def of(self, name: str) -> list[dict[str, Any]]:
         return [row for event, row in self.rows if event == name]
@@ -65,7 +68,9 @@ def station() -> Iterator[Callable[..., MmsStation]]:
     def start(tree: Tree, port: int, **config: Any) -> MmsStation:
         fatal = threading.Event()
         s = MmsStation(
-            ServerConfig("127.0.0.1", port, integrity_period=0, **config),
+            ServerConfig(
+                "127.0.0.1", port, integrity_period=0, write_block_settings=True, **config
+            ),
             tree,
             on_fatal=fatal.set,
             timeout=2,
@@ -126,6 +131,80 @@ def test_a_row_holds_only_what_the_report_carried(server, station) -> None:
     assert len(out.of(f"{LD}/MMDC1/Watt")) == 1
 
 
+def test_a_replayed_report_sits_where_it_happened_by_the_ieds_own_clock() -> None:
+    tree = Tree(out := Recorder())
+    tree.register("ied", [], [URCB])
+
+    def report(rx_s: int, ied_s: int, replayed: bool = False) -> Report:
+        return Report(
+            URCB, "r", rx_s * 10**9, 0, ied_s * 10**9, None, None, None, None, (), replayed
+        )
+
+    # An IED with no time sync, 1000 s behind. Its backlog waits for the first live report.
+    assert tree.log_report(report(5000, 3990, replayed=True)) == 0 and not out.at
+    tree.log_report(report(5000, 4000))
+    tree.log_report(report(5030, 4010, replayed=True))
+    assert out.at == [4990 * 10**9, 5000 * 10**9, 5010 * 10**9]
+    # A new connection: the reading starts over, and what still waited goes where it arrived.
+    tree.settle([URCB])
+    assert tree.log_report(report(6000, 4990, replayed=True)) == 0
+    assert tree.settle([URCB]) == 1 and out.at[-1] == 6000 * 10**9
+
+
+def test_a_change_sits_at_the_time_stamp_the_ied_gave_it() -> None:
+    pos = f"{LD}/XSWI9.Pos"
+    member = Member(
+        pos, "ST", ((f"{pos}.stVal", "bits"), (f"{pos}.q", "bits"), (f"{pos}.t", "time"))
+    )
+
+    def placed(
+        tree: Tree, rx_ms: int, t_ms: int, reason: str = "data_change", ok: bool = True
+    ) -> int:
+        """Where the data object's row lands, ms, for a report arriving at rx_ms."""
+        values = ((f"{pos}.stVal", 2), (f"{pos}.q", 0), (f"{pos}.t", t_ms * 10**6))
+        entry = ReportEntry(pos, "ST", None, (reason,), None, values, ok)
+        tree.log_report(Report(URCB, "r", rx_ms * 10**6, 0, None, None, None, None, None, (entry,)))
+        return tree.source.at[-2] // 10**6  # its row, then the block's
+
+    def tree() -> Tree:
+        made = Tree(Recorder())
+        made.register("ied", [member], [URCB])
+        return made
+
+    # A clock the IED vouches for, in step with ours: `t` as it is. A repeat stays with its report.
+    synced = tree()
+    assert placed(synced, 100_000, 99_960) == 99_960
+    assert placed(synced, 102_000, 99_960, "integrity") == 102_000
+    # An hour behind and said so: two changes 200 ms apart stay 200 ms apart, however they arrive.
+    behind = tree()
+    assert placed(behind, 200_000, 200_000 - 3_600_005, ok=False) == 200_000
+    assert placed(behind, 200_500, 200_200 - 3_600_005, ok=False) == 200_200
+    # The same `t` again, from an IED that does not stamp every change: with its report.
+    assert placed(behind, 200_600, 200_200 - 3_600_005, ok=False) == 200_600
+    # Two minutes on its clock has drifted 2 s: the old reading is gone, so with its report.
+    assert placed(behind, 320_000, 318_000 - 3_600_005, ok=False) == 320_000
+    # Its clock then steps back an hour: nothing to place by, so with its report.
+    assert placed(behind, 321_000, 321_000 - 7_200_000, ok=False) == 321_000
+    # Vouched for, yet two hours off (a time zone): not believed as it is.
+    assert placed(tree(), 300_000, 300_000 - 7_200_000) == 300_000
+
+
+def test_a_change_reported_with_its_time_stamp_lands_on_it(server, station) -> None:
+    """Through the real decode: the IED stamps the object 40 ms before the report leaves."""
+    out = Recorder()
+    station(Tree(out), server.port, reports=[OBJ])
+    out.wait(POS, 1)
+
+    stamp = datetime.now(UTC) - timedelta(milliseconds=40)
+    with server.model.batch():
+        server.model.set(f"{LD}/XSWI1.Pos.t[ST]", stamp)
+        server.model.set(f"{LD}/XSWI1.Pos.stVal[ST]", 2)
+    change = out.wait(POS, 2)[1]
+    at = out.at[[i for i, (name, _) in enumerate(out.rows) if name == POS][1]]
+    assert change["stVal"] == 2 and at == change["t"]
+    assert abs(at - int(stamp.timestamp() * 1e9)) < 1_000_000
+
+
 def test_a_block_the_server_lacks_stops_the_station_with_the_reason(server, station) -> None:
     s = station(Tree(Recorder()), server.port, reports=[f"{LD}/LLN0$RP$nope01"])
     assert s.fatal_event.wait(3)
@@ -151,7 +230,7 @@ def test_rows_reach_a_trace_file_through_the_sdk(server, station, tmp_path) -> N
     namespace = zelos_sdk.TraceNamespace("station-test")
     path = tmp_path / "station.trz"
     with zelos_sdk.TraceWriter(str(path), namespace=namespace):
-        source = zelos_sdk.TraceSource("IEC61850", namespace=namespace)
+        source = zelos_sdk.TraceSource("IEC-61850", namespace=namespace)
         s = station(Tree(source), server.port, reports=[OBJ], reads=[(f"{IND}[ST]", 0.1)])
         deadline = time.monotonic() + 3
         while s.status()["rows"] < 6 and time.monotonic() < deadline:

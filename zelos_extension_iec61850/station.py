@@ -9,7 +9,9 @@ Rows land in the IEC 61850 model, beside the GOOSE control blocks:
 
 A row holds only what its PDU carried: a data-change report leaves the
 attributes it did not include empty, nothing is filled from an earlier value.
-Row time is receive time; the IED's own `t` stays a field.
+A row sits where the IED says the change happened when its report carries the
+data object's `t`, else where the report arrived (`Tree._changed_at`); `t`
+stays a field either way.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -29,6 +32,18 @@ from .mms import Member, MmsError, Report, ServerConfig, Session
 logger = logging.getLogger(__name__)
 
 #: Inclusion reasons as one bitmask, the values other 61850 stacks use.
+#: Reasons a value is new (data change, quality change, data update), or only repeated.
+_CHANGE, _SNAPSHOT = 1 | 2 | 4, 8 | 16
+#: An IED's `t` this close to where its report sits is taken as it is, ns.
+_AGREES_NS = 1_000_000_000
+#: A live change is not placed further before its arrival than this, ns: the clock
+#: reading is stale then (the IED's clock stepped).
+_LIVE_LAG_NS = 5_000_000_000
+#: A clock reading is the least of the samples this recent, ns, so it follows a clock
+#: that drifts or steps and forgets one odd report; and the most it keeps.
+_READING_AGE_NS = 60_000_000_000
+_READINGS = 256
+
 REASON_BITS = {
     "data_change": 1,
     "quality_change": 2,
@@ -87,6 +102,7 @@ def parse_servers(config: dict) -> list[ServerConfig]:
                 reads=[
                     (r.get("ref", ""), r.get("interval_s", 1.0)) for r in entry.get("reads") or []
                 ],
+                write_block_settings=bool(entry.get("write_block_settings")),
             )
         except (MmsError, TypeError, ValueError) as exc:
             raise ConfigError(f"{where}: {exc}") from exc
@@ -99,6 +115,18 @@ def parse_servers(config: dict) -> list[ServerConfig]:
             raise ConfigError(f"{where}: a server named {server.label!r} is already configured.")
         servers.append(server)
     return servers
+
+
+def _sample(readings: dict[str, deque[tuple[int, int]]], rcb: str, now: int, value: int) -> None:
+    readings.setdefault(rcb, deque(maxlen=_READINGS)).append((now, value))
+
+
+def _reading(readings: dict[str, deque[tuple[int, int]]], rcb: str, now: int) -> int | None:
+    """The least recent sample of a block's clock against ours, or None without one."""
+    samples = readings.get(rcb, ())
+    while samples and now - samples[0][0] > _READING_AGE_NS:
+        samples.popleft()
+    return min((value for _, value in samples), default=None)
 
 
 def _split(leaf: str) -> tuple[str, str]:
@@ -118,6 +146,12 @@ class Tree:
         self._fields: dict[tuple[str, str], tuple[str, str]] = {}  # (leaf, fc) -> (event, field)
         self._schemas: dict[str, tuple] = {}
         self._refused: set[tuple[str, str]] = set()  # (rcb, member) already warned about
+        # rcb -> (when, our clock minus the IED's), ns: by TimeOfEntry, and by its data
+        # objects' `t`; and rcb -> event -> the last `t` a row was placed by.
+        self._ahead: dict[str, deque[tuple[int, int]]] = {}
+        self._behind: dict[str, deque[tuple[int, int]]] = {}
+        self._stamped: dict[str, dict[str, int]] = {}
+        self._held: dict[str, list[Report]] = {}  # rcb -> replayed reports awaiting `_ahead`
 
     def register(self, label: str, members: Iterable[Member], rcbs: Iterable[str]) -> None:
         """Declare the data object events `members` fill and the `rcbs` events.
@@ -174,9 +208,67 @@ class Tree:
         return len(rows)
 
     def log_report(self, report: Report) -> int:
-        """The report's row and its data objects' rows; the rows written."""
+        """The report's row and its data objects' rows; the rows written.
+
+        A replayed report goes where the IED recorded it. The IED's clock is read
+        against ours on live reports, the least delayed one best, so an IED without
+        time sync places it right too. One that arrives before that reading waits
+        for it: the general interrogation that ends a replay gives it.
+        """
+        if report.time_ns and not report.replayed:
+            _sample(self._ahead, report.rcb, report.rx_ns, report.rx_ns - report.time_ns)
+        elif report.time_ns and _reading(self._ahead, report.rcb, report.rx_ns) is None:
+            self._held.setdefault(report.rcb, []).append(report)
+            return 0
+        held = self._held.pop(report.rcb, ())
+        return sum(self._write(r) for r in (*held, report))
+
+    def settle(self, rcbs: Iterable[str]) -> int:
+        """A connection to these blocks began or ended: the clock readings start
+        over, as the IED may have restarted, and what still waited for one goes
+        where it arrived. The rows written."""
+        rows = 0
+        for rcb in rcbs:
+            self._ahead.pop(rcb, None)
+            self._behind.pop(rcb, None)
+            self._stamped.pop(rcb, None)
+            rows += sum(self._write(r) for r in self._held.pop(rcb, ()))
+        return rows
+
+    def _changed_at(
+        self, report: Report, event: str, at: int, reason: int, stamp: tuple[int, bool] | None
+    ) -> int:
+        """Where a data object's row goes: a change, at the `t` the IED gave it.
+
+        `t` as it is where the IED vouches for its clock and it agrees with the
+        report's own place within a second. Otherwise `t` read against our clock
+        on live changes of the same block, which keeps their order and spacing.
+        A row without `t`, or one that repeats a value (integrity, general
+        interrogation), stays with its report; so does one whose `t` is no newer
+        than the object's last, from an IED that does not stamp every change.
+        """
+        if stamp is None or not stamp[0] or not reason & _CHANGE or reason & _SNAPSHOT:
+            return at
+        t, clock_ok = stamp
+        last = self._stamped.setdefault(report.rcb, {})
+        if event in last and t <= last[event]:
+            return at
+        last[event] = t
+        if not report.replayed:
+            _sample(self._behind, report.rcb, report.rx_ns, report.rx_ns - t)
+        if clock_ok and abs(at - t) <= _AGREES_NS:
+            return t
+        behind = _reading(self._behind, report.rcb, report.rx_ns)
+        if behind is not None:
+            when = min(t + behind, report.rx_ns)
+            if report.replayed or report.rx_ns - when <= _LIVE_LAG_NS:
+                return when
+        return at
+
+    def _write(self, report: Report) -> int:
         rows: dict[str, dict[str, Any]] = {}
         reasons: dict[str, int] = {}
+        stamps: dict[str, tuple[int, bool]] = {}  # event -> its data object's t, and clock_ok
         for entry in report.entries:
             if entry.error:
                 # The IED sent an access error in place of the value: say so once.
@@ -195,13 +287,18 @@ class Tree:
                 if value is not None:
                     rows.setdefault(event, {})[field] = value
                     reasons[event] = reasons.get(event, 0) | reason
-        # A replayed report is stamped when the IED recorded it, not when it arrived.
-        at = report.time_ns if report.replayed and report.time_ns else report.rx_ns
+                    if field == "t":
+                        stamps[event] = (value, entry.clock_ok)
+        at = report.rx_ns
+        ahead = _reading(self._ahead, report.rcb, report.rx_ns)
+        if report.replayed and report.time_ns and ahead is not None:
+            at = min(report.time_ns + ahead, at)
         extra: dict[str, Any] = {"src": "report", "rcb": report.rcb}
         if report.seq_num is not None:
             extra["rpt_sqnum"] = report.seq_num
         for event, row in rows.items():
-            self.source.log_at(at, event, {**row, **extra, "reason": reasons[event]})
+            when = self._changed_at(report, event, at, reasons[event], stamps.get(event))
+            self.source.log_at(when, event, {**row, **extra, "reason": reasons[event]})
         block = {
             "rptID": report.rpt_id,
             "sqNum": report.seq_num,
@@ -295,6 +392,8 @@ class MmsStation:
         except Exception as exc:  # a bug must stop the extension legibly, not a silent thread
             logger.exception("%s: MMS acquisition failed", self.name)
             self._fail(MmsError(f"{self.name}: MMS acquisition failed: {exc}"))
+        finally:
+            self._counts["rows"] += self.tree.settle(self._blocks)
 
     def _fail(self, exc: MmsError) -> None:
         self.fatal, self._state, self._last_error = exc, "failed", str(exc)
@@ -313,6 +412,7 @@ class MmsStation:
         ]
         members = [m for ms in blocks.values() for m in ms] + polled + [m for m, _ in identity]
         self.tree.register(self.name, members, blocks)
+        self._counts["rows"] += self.tree.settle(blocks)
         now = time.time_ns()
         for member, values in identity:
             self._counts["rows"] += self.tree.log(now, member.fc, values, {"src": "read"})

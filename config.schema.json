@@ -52,7 +52,7 @@
     "servers": {
       "type": "array",
       "title": "MMS Servers",
-      "description": "IEDs to read over MMS (TCP). Read-only: values arrive through the report control blocks named here and through polled reads; the only writes are to those blocks (reservation, trigger and report options, integrity period, enable). The 'Browse Server' action lists a server's blocks and data sets.",
+      "description": "IEDs to read over MMS (TCP). Read-only: values arrive through the report control blocks named here and through polled reads; the only writes are to those blocks: reservation and enable, and with 'Write Block Settings' their trigger options, report options and integrity period. The 'Browse Server' action lists a server's blocks and data sets.",
       "items": {
         "title": "Server",
         "type": "object",
@@ -117,6 +117,12 @@
               ]
             },
             "default": []
+          },
+          "write_block_settings": {
+            "type": "boolean",
+            "title": "Write Block Settings",
+            "description": "Off: each block is enabled as the IED holds it, the way a station client uses a configured block, and a buffered block keeps what it recorded before the extension connected. On: the extension sets its own trigger options (data change, quality change, a 2 s integrity period, general interrogation) and report options, and restores the IED's when it stops. Use it for an IED whose blocks have no triggers configured; writing them empties a buffered block.",
+            "default": false
           }
         },
         "required": [
@@ -140,8 +146,8 @@
           "title": "Prefix",
           "description": "Trace source, one tree for the station: data objects at '<prefix>/<LD>/<LN>/<DO>', control blocks at '<prefix>/<LD>/LLN0/GO|RP|BR/<name>', per-frame GOOSE rows at '<prefix>/<name>/goose'.",
           "minLength": 1,
-          "default": "IEC61850",
-          "ui:placeholder": "IEC61850"
+          "default": "IEC-61850",
+          "ui:placeholder": "IEC-61850"
         },
         "replay_pcap": {
           "type": "string",

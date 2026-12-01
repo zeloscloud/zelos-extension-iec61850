@@ -179,9 +179,9 @@ def list_gocbs() -> dict[str, Any]:
     "goose_stnum_gaps, goose_sqnum_gaps, goose_tal_expired, goose_schema_changes). "
     "kernel_drops climbing means the kernel buffer is too small; goose_tal_expired "
     "climbing with no gaps means a publisher is late, not lost. status is error "
-    "when a capture has ended. Per MMS server: state (connecting, connected, "
-    "reconnecting, failed), the enabled report control blocks, connects, reports, "
-    "reads, rows, and the last error.",
+    "when a capture has ended or an MMS server has failed. Per MMS server: state "
+    "(connecting, connected, reconnecting, failed), the enabled report control "
+    "blocks, connects, reports, reads, rows, and the last error.",
     read_only=True,
 )
 def get_status() -> dict[str, Any]:
@@ -198,6 +198,14 @@ def get_status() -> dict[str, Any]:
             "status": "error",
             "message": f"Capture ended on {', '.join(ended)}: see its 'error' and the "
             "extension log. Restart the extension to capture again.",
+            "interfaces": rows,
+            "servers": servers,
+        }
+    if failed := [str(s["name"]) for s in servers if s["state"] == "failed"]:
+        return {
+            "status": "error",
+            "message": f"MMS server {', '.join(failed)} stopped: see its 'last_error'. "
+            "Fix the configuration and restart the extension.",
             "interfaces": rows,
             "servers": servers,
         }

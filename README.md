@@ -3,15 +3,15 @@
 IEC 61850 GOOSE and MMS, in your Zelos workspace.
 
 - 📡 **Subscribe to a segment**: pick a network interface; every control block publishing on it appears, nothing to connect to
-- 🧩 **One event per control block**: `IEC61850/<LD>/LLN0/GO/<gcb>`, the gocbRef as a path, with the header (`stNum`, `sqNum`, `t`, `timeAllowedtoLive`, `simulation`, `confRev`, ...) and every dataset member as a typed field
+- 🧩 **One event per control block**: `IEC-61850/<LD>/LLN0/GO/<gcb>`, the gocbRef as a path, with the header (`stNum`, `sqNum`, `t`, `timeAllowedtoLive`, `simulation`, `confRev`, ...) and every dataset member as a typed field
 - 📄 **Named by SCL**: add the station's `.scd`/`.cid` and members read `lnName_doName_daName`; without it they are `d00`, `d01`, ...
-- 🔌 **Read an IED over MMS**: reports (buffered and unbuffered) and polled reads land as one event per data object, `IEC61850/<LD>/<LN>/<DO>`, in the same tree
+- 🔌 **Read an IED over MMS**: reports (buffered and unbuffered) and polled reads land as one event per data object, `IEC-61850/<LD>/<LN>/<DO>`, in the same tree
 - 🩺 **Health per control block**: per-frame `stnum_gap`, `sqnum_gap`, `tal_expired` flags, so a lost or late publisher shows up as a signal
 - 📁 **Open a pcap**: decode `.pcap`/`.pcapng`, plain or gzip/zstd compressed, with no privileges and no NIC
 - 🎛️ **Demo**: a bundled one-minute capture, for trying it without a substation
 - ⏱️ **One timeline**: trips line up with your Sampled Values, Modbus and sensor data
 
-Read-only by design: this extension never publishes a GOOSE message, and over MMS it writes only to the report control blocks you name: their reservation, trigger and report options, integrity period and enable. No data, setting or control is ever written.
+Read-only by design: this extension never publishes a GOOSE message, and over MMS it writes only to the report control blocks you name: their reservation and enable, and with `write_block_settings` their trigger options, report options and integrity period. No data, setting or control is ever written.
 
 ## Quick start
 
@@ -22,7 +22,7 @@ In the app:
 1. **Install** IEC-61850 from the Extensions view
 2. **Configure**: add an interface and pick the NIC on the station bus; optionally its SCL file, so members get their IEC 61850 names
 3. **Save & Start**
-4. **Plot**: control blocks appear under **IEC61850 → logical device → LLN0 → GO**; drag a member into the workspace
+4. **Plot**: control blocks appear under **IEC-61850 → logical device → LLN0 → GO**; drag a member into the workspace
 
 Live capture needs a one-time grant on the machine running the agent ([below](#granting-capture-rights)); the **Check permissions** action prints the command. Decoding a file needs nothing.
 
@@ -39,7 +39,7 @@ Decoding a file instead plays it once at the capture's pace, then the extension 
 zelos extensions start zeloscloud.zelos-extension-iec61850 --config '{"advanced": {"replay_pcap": "station.pcapng", "replay_scl": "station.scd"}}'
 ```
 
-Per-frame rows are under **prefix (default IEC61850) → your interface → goose**.
+Per-frame rows are under **prefix (default IEC-61850) → your interface → goose**.
 
 ## Granting capture rights
 
@@ -72,7 +72,7 @@ keeps everything else on the station bus (Sampled Values, IP) out of the trace.
 
 | Event | One row per | Fields |
 | --- | --- | --- |
-| `<prefix>/<LD>/LLN0/GO/<gcb>` | GOOSE message of that control block (`FULLLD0/LLN0$GO$dcdc` → `IEC61850/FULLLD0/LLN0/GO/dcdc`) | the IEC 61850-8-1 header, named as on the wire: `appid`, `length`, `reserved1`, `reserved2`, `s_bit`, `gocbRef`, `timeAllowedtoLive`, `datSet`, `goID`, `t`, `t_quality`, `stNum`, `sqNum`, `simulation`, `confRev`, `ndsCom`, `numDatSetEntries`; then `src_mac`, `vlan_id`; then one field per dataset member (SCL name, else `d00`, `d01`, ... with the ASN.1 type in the description); then `stnum_gap`, `sqnum_gap`, `tal_expired` |
+| `<prefix>/<LD>/LLN0/GO/<gcb>` | GOOSE message of that control block (`FULLLD0/LLN0$GO$dcdc` → `IEC-61850/FULLLD0/LLN0/GO/dcdc`) | the IEC 61850-8-1 header, named as on the wire: `appid`, `length`, `reserved1`, `reserved2`, `s_bit`, `gocbRef`, `timeAllowedtoLive`, `datSet`, `goID`, `t`, `t_quality`, `stNum`, `sqNum`, `simulation`, `confRev`, `ndsCom`, `numDatSetEntries`; then `src_mac`, `vlan_id`; then one field per dataset member (SCL name, else `d00`, `d01`, ... with the ASN.1 type in the description); then `stnum_gap`, `sqnum_gap`, `tal_expired` |
 | `<prefix>/<name>/goose` | GOOSE frame on that interface | `frame_no`, `iface`, the header above, `src_mac`, `dst_mac`, `vlan_id`, `vlan_pcp`, `malformed` |
 | `<prefix>/<name>/packets`, `stats` | captured frame, capture tick | as the Packet extension |
 
@@ -94,13 +94,17 @@ zelos extensions start zeloscloud.zelos-extension-iec61850 --config '{"servers":
 | `<prefix>/<LD>/<LN>/<DO>` | report or read that carried the data object | its attributes, path joined by `_` (`stVal`, `mag_f`, `q`, `t`), typed by the server; then `src` (`report` or `read`), `rcb`, `rpt_sqnum`, `reason` |
 | `<prefix>/<LD>/LLN0/RP/<name>`, `.../BR/<name>` | report received | `rptID`, `sqNum`, `timeOfEntry`, `entryID`, `confRev`, `bufOvfl`, `datSet`, `n_included`, `reasons` |
 
+- a row sits where the change happened when its report carries the data object's `t`: at `t` itself where the IED's time quality says its clock is synchronized and `t` is within a second of the report, otherwise at `t` read against this machine's clock on live changes, which keeps order and spacing with an unsynchronized IED. A row without `t`, and one that repeats a value (integrity, general interrogation), sits where its report arrived. List the whole data object in the data set, not only its value, to get `t`
 - a row holds only what its report carried: a data-change report leaves the other attributes empty
+- a data object that two enabled blocks both report gets a row from each on every change, as each block sends its own report; `rcb` says which block a row came from, and the log names the shared objects at start
 - `reason` is a bitmask: 1 data change, 2 quality change, 4 data update, 8 integrity, 16 general interrogation
 - `sqNum` and `rpt_sqnum` are the IED's counter: it wraps at 255 on an unbuffered block and at 65535 on a buffered one, and starts over when the block is enabled again
-- every block is enabled with data change, quality change, a 2 s integrity period and a general interrogation, so the first report carries every member
-- `q` and `stVal` of a double point are the bit string as an integer (position: 1 off, 2 on); `t` is ns since the epoch; the event time is the receive time
-- a buffered block resumes after a lost connection: the changes the IED buffered meanwhile arrive on reconnect, at the IED's `timeOfEntry`, followed by a general interrogation. A restart of the extension starts fresh, and an IED keeps a block reserved for a few seconds after its client is gone, which delays the reconnect by as much
-- a lost connection is retried and the blocks enabled again; a block another client holds is retried until it frees; a block or reference the server does not have stops the extension with the reason
+- every block is enabled as the IED holds it, the way a station client uses a configured block: its triggers, report options and integrity period are the IED's, and a general interrogation is asked for where its triggers have one, so the first report carries every member. A block with no change or integrity trigger sends nothing; the log says so. Resuming a buffered block after a lost connection needs the entryID among its report options, and placing what it buffered needs the report time stamp and the reason for inclusion; the log says when a block lacks them
+- with `write_block_settings` the extension sets its own instead, for an IED whose blocks are not configured: data change, quality change, a 2 s integrity period and general interrogation. Writing them empties a buffered block, as the standard requires, so what it recorded before the extension connected is gone; an IED that fixes these settings refuses the write
+- settings the extension wrote are replaced by the block's own when it stops or releases the block. Give the extension its own block instance: a block keeps these settings if the process is killed, or stops while the IED is unreachable
+- `q` and `stVal` of a double point are the bit string as an integer (position: 1 off, 2 on); `t` is ns since the epoch
+- a buffered block resumes after a lost connection: the changes the IED buffered meanwhile arrive on reconnect, followed by a general interrogation. Whatever a buffered block sends before that interrogation, on a first connect too, sits where the IED recorded it: the IED's clock is read against this machine's on live reports, so an IED without time sync places them right as well. A restart of the extension starts fresh, and an IED keeps a block reserved for a few seconds after its client is gone, which delays the reconnect by as much
+- a lost connection is retried and the blocks enabled again; a block another client holds is retried until it frees; a block or reference the server does not have stops that server with the reason, and the other servers and captures keep running
 - two servers with the same logical device name are refused
 
 ## Settings
@@ -114,7 +118,8 @@ zelos extensions start zeloscloud.zelos-extension-iec61850 --config '{"servers":
 | `servers[].name` | host | Names the server in logs and status |
 | `servers[].reports` | – | Report control blocks to reserve and enable: `LD/LLN0$RP$name01`, `LD/LLN0$BR$name01` |
 | `servers[].reads` | – | `{ref, interval_s}`: a data object or attribute read on an interval, `LD/LN.DO[FC]` |
-| `advanced.prefix` | `IEC61850` | Trace source, one tree for the station: data objects at `<prefix>/<LD>/<LN>/<DO>`, control blocks at `<prefix>/<LD>/LLN0/GO\|RP\|BR/<name>`, per-frame rows at `<prefix>/<name>/goose` |
+| `servers[].write_block_settings` | `false` | Set the extension's own trigger options, report options and integrity period on each block, and restore the IED's on stop. Off: blocks are enabled as the IED holds them |
+| `advanced.prefix` | `IEC-61850` | Trace source, one tree for the station: data objects at `<prefix>/<LD>/<LN>/<DO>`, control blocks at `<prefix>/<LD>/LLN0/GO\|RP\|BR/<name>`, per-frame rows at `<prefix>/<name>/goose` |
 | `advanced.replay_pcap` | – | Decode this `.pcap`/`.pcapng` (plain or `.gz`/`.zst`) instead of capturing; plays once, then exits. `interfaces` is ignored |
 | `advanced.replay_scl` | – | SCD/CID file for the replayed capture's publishers |
 | `advanced.log_level` | `INFO` | |
@@ -137,7 +142,7 @@ zelos extensions start zeloscloud.zelos-extension-iec61850 --config '{"servers":
 zelos actions execute IEC-61850/check_permissions
 ```
 
-A capture that ends while running is logged and reported by `get_status`; when the last one ends, the extension logs the reason and exits with an error. Restart it to capture again.
+A capture that ends while running, or an MMS server stopped by a configuration error, is logged and reported by `get_status`; the rest keep running. When nothing is left, the extension logs the reason and exits with an error. Restart it to capture again.
 
 ## CLI
 

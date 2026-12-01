@@ -32,7 +32,7 @@ def _column(path: Path, field: str, *more: str) -> list[tuple]:
         window = reader.time_range()
         result = reader.query(
             [s.id for s in reader.list_data_segments()],
-            [f"*/IEC61850/{f}" for f in fields],
+            [f"*/IEC-61850/{f}" for f in fields],
             window.start,
             window.end,
         )
@@ -59,7 +59,15 @@ def test_reported_and_read_values_match_the_ied_log(tmp_path: Path) -> None:
     try:
         port = ied.stdout.readline().split()[1]
         cli = subprocess.Popen(
-            [sys.executable, "main.py", "mms", "127.0.0.1", "--port", port]
+            [
+                sys.executable,
+                "main.py",
+                "mms",
+                "127.0.0.1",
+                "--port",
+                port,
+                "--write-block-settings",
+            ]
             + ["--report", f"{LD}/LLN0$RP$urcbObj01", "--read", f"{ind}[ST]=0.05"]
             + ["--file", str(trace)],
             cwd=REPO,
@@ -116,7 +124,15 @@ def test_a_buffered_block_loses_nothing_across_a_dropped_link(tmp_path: Path) ->
     try:
         port = ied.stdout.readline().split()[1]
         cli = subprocess.Popen(
-            [sys.executable, "main.py", "mms", "127.0.0.1", "--port", port]
+            [
+                sys.executable,
+                "main.py",
+                "mms",
+                "127.0.0.1",
+                "--port",
+                port,
+                "--write-block-settings",
+            ]
             + ["--report", f"{LD}/LLN0$BR$brcbMeas01", "--file", str(trace)],
             cwd=REPO,
             env=env,

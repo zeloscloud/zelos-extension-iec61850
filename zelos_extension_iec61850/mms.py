@@ -23,7 +23,15 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
-from open61850.data import ArrayData, BitStringData, BoolData, StructureData, TimestampData
+from open61850.data import (
+    ArrayData,
+    BitStringData,
+    BoolData,
+    IntData,
+    StructureData,
+    TimestampData,
+    UIntData,
+)
 from open61850.mms import (
     AssociationError,
     DataAccessError,
@@ -58,6 +66,9 @@ INTEGRITY_PERIOD_S = 2.0
 HEARTBEAT_S = 5.0
 #: Report queue poll: the latency of a stop or a lost connection being noticed.
 POLL_S = 0.2
+#: A buffered block's reports count as what it buffered until its general interrogation,
+#: or this long after it was enabled, seconds: an IED may send none.
+REPLAY_S = 30.0
 #: Per-request bound on the release writes in `Session.close`.
 RELEASE_TIMEOUT_S = 1.0
 
@@ -71,6 +82,10 @@ OPT_FLDS = OptFlds(
     entry_id=True,
     conf_revision=True,
 )
+
+#: The order open61850 writes a block's attributes when enabling it.
+_WRITE_ORDER = ("ResvTms", "Resv", "IntgPd", "BufTm", "TrgOps", "OptFlds", "PurgeBuf", "EntryID")
+_WRITE_ORDER += ("RptEna", "GI")
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _T = TypeVar("_T")
@@ -116,6 +131,9 @@ class ServerConfig:
     reports: list[str] = field(default_factory=list)  # LD/LLN0$BR$name or LD/LLN0.name
     reads: list[tuple[str, float]] = field(default_factory=list)  # (reference, interval s)
     integrity_period: float = INTEGRITY_PERIOD_S  # seconds, 0 for none
+    #: Write this client's trigger options, report options and `integrity_period` to each
+    #: block, and the IED's own back on close. Off: blocks are enabled as the IED holds them.
+    write_block_settings: bool = False
 
     def __post_init__(self) -> None:
         self.host = self.host.strip()
@@ -158,6 +176,7 @@ class ReportEntry:
     reasons: tuple[str, ...]  # ReasonCode fields set: data_change, integrity, ...
     error: str | None = None
     values: Values = ()  # the member's leaves; empty on an access error
+    clock_ok: bool = False  # it carries time stamps, none flagged unsynchronized or failed
 
 
 @dataclass(frozen=True)
@@ -174,7 +193,7 @@ class Report:
     buf_ovfl: bool | None
     entry_id: bytes | None
     entries: tuple[ReportEntry, ...]
-    replayed: bool = False  # buffered while away, sent on resume: `time_ns` is when it happened
+    replayed: bool = False  # buffered before the block was enabled: `time_ns` is when it happened
 
 
 @dataclass(frozen=True)
@@ -184,6 +203,8 @@ class _Block:
     name: ObjectName
     members: tuple[Member, ...]
     types: tuple[MmsType, ...]
+    #: Attributes this client changed, as the IED had them: written back on close.
+    changed: dict[str, Any] = field(default_factory=dict)
 
     @property
     def text(self) -> str:
@@ -197,8 +218,9 @@ class _Block:
             error = str(e.value) if isinstance(e.value, DataAccessError) else None
             value = None if error else _plain(e.value)
             values = () if error else _values(member, self.types[e.index], e.value)
+            reasons, clock_ok = _reasons(e.reason), not error and _clock_ok(e.value)
             entries.append(
-                ReportEntry(member.reference, member.fc, value, _reasons(e.reason), error, values)
+                ReportEntry(member.reference, member.fc, value, reasons, error, values, clock_ok)
             )
         return Report(
             rcb=self.text,
@@ -225,7 +247,10 @@ class Session:
         self._model = ServerModel()  # logical devices discovered so far, for FC lookup
         # By RptID. The receive thread reads it, so a block goes in before it is enabled.
         self._blocks: dict[str, _Block] = {}
-        self._replaying: set[str] = set()  # RptIDs resumed, until their GI arrives
+        # Buffered blocks' RptIDs whose reports are still what they buffered: until their
+        # GI arrives, or the monotonic time here passes.
+        self._replaying: dict[str, float] = {}
+        self._shared: set[tuple[str, str]] = set()  # block pairs already said to overlap
         self._queue: queue.Queue[Report] = queue.Queue()
         self._types: dict[Ref, tuple[Member, MmsType]] = {}
 
@@ -300,19 +325,57 @@ class Session:
         *,
         integrity_period: float = INTEGRITY_PERIOD_S,
         resume: Mapping[str, bytes] | None = None,
+        originals: dict[str, dict[str, Any]] | None = None,
+        write: bool = False,
+        noted: set[tuple[str, str]] | None = None,
     ) -> list[str]:
         """Reserve and enable report control blocks; their MMS references, in order.
 
-        Triggers: data change, quality change, integrity every `integrity_period`
-        seconds (0 for none) and general interrogation, with a GI once enabled
-        so the first report carries every member. Blocks enabled before a
-        failure stay enabled until `close()`.
+        Each block is enabled as the IED holds it: its reports are what the IED's
+        own settings make them, and a buffered block keeps what it buffered before
+        this client came. A GI is asked for where the block's triggers have one, so
+        the first report carries every member. Blocks enabled before a failure
+        stay enabled until `close()`.
 
-        `resume` maps a buffered block's reference to the last EntryID received
-        from it: the IED then sends what it buffered since, marked `replayed`,
-        before the GI. An IED that no longer holds that entry starts fresh.
+        A buffered block sends what it buffered before the GI, marked `replayed`.
+        `resume` maps its reference to the last EntryID received from it: the IED
+        then sends only what it buffered since. An IED that no longer holds that
+        entry sends all it holds.
+
+        `write` sets this client's own instead: data change, quality change,
+        integrity every `integrity_period` seconds (0 for none) and general
+        interrogation, with the report options the rows need. They are written
+        only where they differ, which empties a buffered block, and `close()`
+        writes the IED's own values back. `originals` carries those values across
+        sessions, so a block re-enabled after a lost connection is still restored
+        to what it first held. `noted` likewise carries which blocks were already
+        said to report the same data.
         """
-        return [self._enable(ref, integrity_period, resume or {}) for ref in refs]
+        originals = {} if originals is None else originals
+        self._shared = self._shared if noted is None else noted
+        enabled = [
+            self._enable(ref, integrity_period, resume or {}, originals, write) for ref in refs
+        ]
+        self._warn_shared()
+        return enabled
+
+    def _warn_shared(self) -> None:
+        """Say once which data two enabled blocks both report: one change, a row from each."""
+        blocks = list(self._blocks.values())
+        for i, a in enumerate(blocks):
+            for b in blocks[i + 1 :]:
+                shared = sorted({m.reference for m in a.members} & {m.reference for m in b.members})
+                if shared and (pair := (a.text, b.text)) not in self._shared:
+                    self._shared.add(pair)
+                    logger.info(
+                        "%s: %s and %s both report %s%s. Each sends its own report of a change, "
+                        "so those data objects get a row from each; the 'rcb' field says which.",
+                        self._where,
+                        a.text,
+                        b.text,
+                        shared[0],
+                        f" and {len(shared) - 1} more" if len(shared) > 1 else "",
+                    )
 
     def reports(self, stop: threading.Event | None = None) -> Iterator[Report]:
         """Reports in arrival order, on the calling thread, until `stop` is set
@@ -322,11 +385,12 @@ class Session:
             if report is not None:
                 yield report
 
-    def close(self) -> None:
+    def close(self, *, restore: bool = True) -> None:
         """Disable and release the blocks this session enabled, then drop the
         association. Best effort and bounded: each release write waits at most
         `RELEASE_TIMEOUT_S`, and a dead link stops them (the server frees a lost
-        client's blocks itself)."""
+        client's blocks itself). `restore` writes back the settings `enable_reports`
+        changed; off when the blocks are about to be enabled again."""
         client, self._client = self._client, None
         if client is None:
             return
@@ -336,6 +400,8 @@ class Session:
             if not client.is_connected:
                 break
             try:
+                if restore:
+                    self._restore(client, block.name, block.changed)
                 _rcb.disable(client, block.name)
             except (MmsConnectionError, MmsTimeout, OSError) as exc:
                 logger.info("%s: %s not released: %s", self._where, block.text, exc)
@@ -347,7 +413,52 @@ class Session:
 
     # --- internals --------------------------------------------------------------
 
-    def _enable(self, ref: str, integrity_period: float, resume: Mapping[str, bytes]) -> str:
+    def _restore(
+        self,
+        client: MmsClient,
+        name: ObjectName,
+        changed: dict[str, Any],
+        only: Iterable[str] | None = None,
+    ) -> None:
+        """Write back what `_enable` changed (`only` some of it), the block disabled
+        first. What is written back leaves `changed`: what stays is still owed."""
+        attributes = [a for a in changed if only is None or a in only]
+        if not attributes:
+            return
+        client.write(_attribute(name, "RptEna"), BoolData(False))
+        for attribute in attributes:
+            try:
+                client.write(_attribute(name, attribute), changed[attribute])
+                del changed[attribute]
+            except DataAccessError as exc:
+                logger.warning(
+                    "%s: %s/%s$%s not restored: %s",
+                    self._where,
+                    name.domain,
+                    name.item,
+                    attribute,
+                    exc,
+                )
+
+    def restore(self, originals: dict[str, dict[str, Any]]) -> None:
+        """Write back what earlier sessions changed and never restored: a block
+        they enabled that this one did not, or a stop between two connections."""
+        assert self._client is not None
+        for text, changed in originals.items():
+            domain, _, item = text.partition("/")
+            try:
+                self._restore(self._client, ObjectName(item, domain), changed)
+            except _LibError as exc:  # another client's by now
+                logger.warning("%s: %s keeps this client's settings: %s", self._where, text, exc)
+
+    def _enable(
+        self,
+        ref: str,
+        integrity_period: float,
+        resume: Mapping[str, bytes],
+        originals: dict[str, dict[str, Any]],
+        write: bool,
+    ) -> str:
         found = []
         for name in _rcb_names(ref):
             status = self._call(f"reading {ref}", lambda c, n=name: _rcb.read_status(c, n))
@@ -383,24 +494,56 @@ class Session:
                 f"{self._where}: {text} and {other.text} share RptID {rpt_id!r}, so their "
                 "reports cannot be told apart. Enable one of them."
             )
-        self._blocks[rpt_id] = _Block(block_name, members, tuple(t for _, t in typed))
-        settings = _rcb.RcbSettings(
-            trg_ops=TRG_OPS, opt_flds=OPT_FLDS, intg_pd_ms=round(integrity_period * 1000)
+        intg_pd_ms = round(integrity_period * 1000)
+        trg, opt, intg = self._call(
+            f"reading {text}",
+            lambda c: c.read_many(
+                [_attribute(block_name, a) for a in ("TrgOps", "OptFlds", "IntgPd")]
+            ),
         )
+        # An attribute already as wanted is not written: a write may purge a BRCB's buffer.
+        same_trg = isinstance(trg, BitStringData) and TrgOps.from_bitstring(trg) == TRG_OPS
+        same_opt = isinstance(opt, BitStringData) and OptFlds.from_bitstring(opt) == OPT_FLDS
+        same_intg = isinstance(intg, IntData | UIntData) and intg.value == intg_pd_ms
+        # A GI is asked for where the block's triggers have one; its reports show it as one
+        # where their options carry the reason.
+        gi = marked = True
+        if not write:
+            same_trg = same_opt = same_intg = True
+            gi = isinstance(trg, BitStringData) and TrgOps.from_bitstring(trg).general_interrogation
+            marked = (
+                isinstance(opt, BitStringData) and OptFlds.from_bitstring(opt).reason_for_inclusion
+            )
+        settings = _rcb.RcbSettings(
+            trg_ops=None if same_trg else TRG_OPS,
+            opt_flds=None if same_opt else OPT_FLDS,
+            intg_pd_ms=None if same_intg else intg_pd_ms,
+            general_interrogation=gi,
+        )
+        # The first values seen are the IED's own; later sessions find this client's.
+        changed = originals.setdefault(text, {})
+        for attribute, value, same in (
+            ("IntgPd", intg, same_intg),
+            ("TrgOps", trg, same_trg),
+            ("OptFlds", opt, same_opt),
+        ):
+            if not same and isinstance(value, BitStringData | IntData | UIntData):
+                changed.setdefault(attribute, value)
+        self._blocks[rpt_id] = _Block(block_name, members, tuple(t for _, t in typed), changed)
         after = resume.get(text)
 
         def enable(client: MmsClient) -> None:
+            if "$BR$" in block_name.item and gi and marked:
+                # What the block buffered comes first, resumed or not, then the GI.
+                self._replaying[rpt_id] = time.monotonic() + REPLAY_S
             if after:
-                self._replaying.add(rpt_id)
                 try:
                     return _rcb.enable(client, block_name, replace(settings, entry_id=after))
                 except _rcb.RcbError as exc:
-                    self._replaying.discard(rpt_id)
                     if exc.attribute != "EntryID":
                         raise
                     logger.warning(
-                        "%s: %s no longer holds entry %s; changes made while disconnected "
-                        "are not replayed.",
+                        "%s: %s no longer holds entry %s; changes older than its buffer are lost.",
                         self._where,
                         text,
                         after.hex(),
@@ -409,14 +552,56 @@ class Session:
 
         try:
             self._call(f"enabling {text}", enable)
-        except MmsError:
+        except MmsError as exc:
             # A partial reservation lapses with the association (a BRCB after ResvTms).
-            del self._blocks[rpt_id]
-            self._replaying.discard(rpt_id)
+            block = self._blocks.pop(rpt_id)
+            cause = exc.__cause__
+            if isinstance(cause, _rcb.RcbError) and not exc.retry and self._client is not None:
+                # The IED refused one write for good: undo the ones made before it.
+                done = _WRITE_ORDER[: _WRITE_ORDER.index(cause.attribute)]
+                try:
+                    self._restore(self._client, block.name, block.changed, done)
+                except (_LibError, OSError) as failed:
+                    logger.info("%s: %s not restored: %s", self._where, text, failed)
+            self._replaying.pop(rpt_id, None)
             raise
         logger.info(
             "%s: enabled %s (RptID %s, %d members)", self._where, text, rpt_id, len(members)
         )
+        if not write:
+            held = TrgOps.from_bitstring(trg) if isinstance(trg, BitStringData) else None
+            if held and not (
+                held.data_change or held.quality_change or held.data_update or held.integrity
+            ):
+                logger.warning(
+                    "%s: %s has no change or integrity trigger set on the IED, so it will "
+                    "send no reports. Set its triggers on the IED, or turn on "
+                    "'write_block_settings' to have the extension set its own.",
+                    self._where,
+                    text,
+                )
+            options = OptFlds.from_bitstring(opt) if isinstance(opt, BitStringData) else None
+            if (
+                "$BR$" in block_name.item
+                and options
+                and not (
+                    options.entry_id and options.report_time_stamp and options.reason_for_inclusion
+                )
+            ):
+                logger.info(
+                    "%s: %s is configured without entryID, report time stamp or reason for "
+                    "inclusion in its reports: what it buffers is not resumed after a lost "
+                    "connection, or not placed in time.",
+                    self._where,
+                    text,
+                )
+            if held and held.general_interrogation is False:
+                logger.info(
+                    "%s: %s has no general-interrogation trigger: its values appear as "
+                    "they change.",
+                    self._where,
+                    text,
+                )
         return text
 
     def _typed(self, ref: Ref) -> tuple[Member, MmsType]:
@@ -456,12 +641,23 @@ class Session:
             if block is None:
                 logger.debug("%s: report for unknown RptID %r", self._where, report.rpt_id)
                 return
-            replayed = report.rpt_id in self._replaying
+            until = self._replaying.get(report.rpt_id)
+            replayed = until is not None
             if replayed and any(
                 e.reason and e.reason.general_interrogation for e in report.entries
             ):
-                self._replaying.discard(report.rpt_id)  # the GI follows what was buffered
+                self._replaying.pop(report.rpt_id, None)  # the GI follows what was buffered
                 replayed = False
+            elif replayed and time.monotonic() >= until:
+                self._replaying.pop(report.rpt_id, None)
+                replayed = False
+                logger.info(
+                    "%s: %s sent no general interrogation within %gs of being enabled: "
+                    "its reports are live from here.",
+                    self._where,
+                    block.text,
+                    REPLAY_S,
+                )
             self._queue.put(block.convert(report, time.time_ns(), replayed))
         except Exception:
             logger.exception("%s: dropped a report that does not decode", self._where)
@@ -567,15 +763,58 @@ def run_with_reconnect(
     the IED buffered meanwhile arrives too. A configuration error raises
     MmsError, as does nothing a retry would fix. An exception from `on_report` ends the loop.
     """
+    hooks = (on_connect, on_read, on_lost)
+    originals: dict[str, dict[str, Any]] = {}  # block -> the attributes as the IED had them
+    try:
+        _run(config, on_report, stop_event, backoff, timeout, heartbeat, originals, hooks)
+    finally:
+        _restore_owed(config, originals, timeout)
+
+
+def _restore_owed(
+    config: ServerConfig, originals: dict[str, dict[str, Any]], timeout: float
+) -> None:
+    """One more association for settings no session restored: a stop that came
+    between two connections, or a block an earlier session enabled alone."""
+    owed = [text for text, changed in originals.items() if changed]
+    if not owed:
+        return
+    session = Session(config, timeout=min(timeout, 2 * RELEASE_TIMEOUT_S))
+    try:
+        session.connect()
+        session.restore(originals)
+    except MmsError as exc:
+        logger.warning("%s keep this client's settings: %s", ", ".join(owed), exc)
+    finally:
+        session.close(restore=False)
+
+
+def _run(
+    config: ServerConfig,
+    on_report: Callable[[Report], None],
+    stop_event: threading.Event,
+    backoff: Sequence[float],
+    timeout: float,
+    heartbeat: float,
+    originals: dict[str, dict[str, Any]],
+    hooks: tuple[Any, Any, Any],
+) -> None:
+    on_connect, on_read, on_lost = hooks
     attempt = 0
     last: dict[str, bytes] = {}  # buffered block -> last EntryID received
+    noted: set[tuple[str, str]] = set()  # block pairs already said to report the same data
     while not stop_event.is_set():
         session = Session(config, timeout=timeout)
         error: MmsError | None = None
         try:
             session.connect()
             session.enable_reports(
-                config.reports, integrity_period=config.integrity_period, resume=last
+                config.reports,
+                integrity_period=config.integrity_period,
+                resume=last,
+                originals=originals,
+                write=config.write_block_settings,
+                noted=noted,
             )
             polls = [[0.0, ref, interval] for ref, interval in config.reads]
             for _, ref, _ in polls:
@@ -607,7 +846,9 @@ def run_with_reconnect(
                 raise
             error = exc
         finally:
-            session.close()
+            # A reconnect follows an error: restoring first would rewrite the block
+            # twice and may purge the buffer a resume replays.
+            session.close(restore=error is None or stop_event.is_set())
         if error is None:
             return
         if on_lost is not None:
@@ -647,6 +888,10 @@ def browse(host: str, port: int = DEFAULT_PORT, *, timeout: float = DEFAULT_TIME
                     }
                 )
     return out
+
+
+def _attribute(rcb: ObjectName, attribute: str) -> ObjectName:
+    return ObjectName(f"{rcb.item}${attribute}", rcb.domain)
 
 
 def _dat_set(status: _rcb.RcbStatus) -> str:
@@ -734,6 +979,20 @@ def _leaf(data: Any, kind: str) -> Any:
     if kind == "time":
         return _ns(data.value)
     return str(data.value) if kind == "str" else data.value
+
+
+def _clock_ok(data: Any) -> bool:
+    """Whether `data` has time stamps and the IED vouches for each: TimeQuality
+    (IEC 61850-7-2) without ClockFailure (0x40) or ClockNotSynchronized (0x20)."""
+    stamps = list(_time_qualities(data))
+    return bool(stamps) and not any(q & 0x60 for q in stamps)
+
+
+def _time_qualities(data: Any) -> Iterator[int]:
+    if isinstance(data, TimestampData):
+        yield data.quality
+    for part in getattr(data, "members", None) or getattr(data, "elements", None) or ():
+        yield from _time_qualities(part)
 
 
 def _values(member: Member, mms_type: MmsType, data: Any) -> Values:

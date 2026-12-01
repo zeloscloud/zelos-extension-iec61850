@@ -115,15 +115,18 @@ def _install_replay_shutdown() -> None:
     signal.signal(signal.SIGINT, handler)
 
 
+_ALL_CAPTURES_ENDED = "Capture has stopped on all interfaces."
+
+
 def run_sessions(
     configs: list[InterfaceConfig], prefix: str, servers: list[ServerConfig] | None = None
 ) -> None:
     """Start every capture and MMS server, wait for shutdown, then stop them in
-    reverse order. An MMS server that cannot go on (a block that does not
-    exist, a refused setting) stops everything and raises its error.
+    reverse order.
 
-    A capture that ends while running is one ERROR line; the rest keep
-    capturing. When the last one ends this raises, and the caller exits
+    A capture that ends while running, or an MMS server that cannot go on (a
+    block that does not exist, a refused setting), is one ERROR line; the rest
+    keep running. When the last one goes this raises, and the caller exits
     non-zero. Unwinding (rather than `os._exit`) matters: the SDK's atexit hook
     drains the trace namespace and blocks until every queued event is delivered.
     """
@@ -140,7 +143,7 @@ def run_sessions(
         if servers:
             tree = Tree(make_trace_source(prefix))
             for server in servers:
-                station = MmsStation(server, tree, on_fatal=stop_event.set)
+                station = MmsStation(server, tree)
                 station.start()
                 stations.append(station)
                 goose_actions.SERVERS[station.name] = station
@@ -153,16 +156,22 @@ def run_sessions(
         )
         # Polled: on Windows a bare wait() is not interrupted by Ctrl+C, the
         # agent's stop signal, so the handler would never run.
-        ended: set[str] = set()
+        ended: set[int] = set()
         while not stop_event.wait(0.5):
-            for session in started:
-                if session.name in ended or not (reason := session.failure()):
+            gone = [
+                (id(s), f"Capture on {s.config.interface} ended: {reason}")
+                for s in started
+                if (reason := s.failure())
+            ]
+            gone += [(id(s), str(s.fatal).rstrip(".")) for s in stations if s.fatal]
+            for key, message in gone:
+                if key in ended:
                     continue
-                ended.add(session.name)
-                message = f"Capture on {session.config.interface} ended: {reason}"
-                if len(ended) == len(started):
-                    # Nothing left to capture: the caller logs this and exits non-zero.
-                    raise RuntimeError(f"{message}. Capture has stopped on all interfaces.")
+                ended.add(key)
+                if len(ended) == len(started) + len(stations):
+                    # Nothing left running: the caller logs this and exits non-zero.
+                    rest = "Nothing is left running." if stations else _ALL_CAPTURES_ENDED
+                    raise RuntimeError(f"{message}. {rest}")
                 logger.error("%s", message)
     finally:
         for station in reversed(stations):
@@ -171,8 +180,6 @@ def run_sessions(
             session.stop()
         goose_actions.CAPTURES.clear()
         goose_actions.SERVERS.clear()
-    if failed := next((s.fatal for s in stations if s.fatal), None):
-        raise failed
 
 
 def run_replay(
