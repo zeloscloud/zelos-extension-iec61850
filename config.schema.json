@@ -3,7 +3,7 @@
   "type": "object",
   "additionalProperties": false,
   "title": "IEC 61850 Configuration",
-  "description": "GOOSE: pick the network interfaces to listen on; every control block on that link appears, there is nothing to connect to. MMS: add each IED's address and the report control blocks or values to acquire. Both land in one tree, by logical device. Optionally add the substation's SCL file (.scd/.cid) to name GOOSE dataset members. Live GOOSE capture needs a one-time grant on the machine running the agent; run the Check permissions action first. MMS and decoding a pcap file need no privileges.",
+  "description": "GOOSE: pick the network interfaces to listen on; every control block on that link appears, there is nothing to connect to. To listen on another Linux host over SSH, add it under Advanced > Remote Devices. MMS: add each IED's address and the report control blocks or values to acquire. Both land in one tree, by logical device. Optionally add the substation's SCL file (.scd/.cid) to name GOOSE dataset members. Live GOOSE capture needs a one-time grant on the machine running the agent; run the Check permissions action first. MMS and decoding a pcap file need no privileges.",
   "ui:options": {
     "autoconfig": "IEC-61850/auto_config"
   },
@@ -134,13 +134,118 @@
     "advanced": {
       "type": "object",
       "title": "Advanced",
-      "description": "Settings that apply to every interface, and replaying a capture file instead.",
+      "description": "Remote devices to capture GOOSE on over SSH, settings that apply to every interface, and replaying a capture file instead.",
       "ui:options": {
         "collapsed": true
       },
       "additionalProperties": false,
       "default": {},
       "properties": {
+        "remote_devices": {
+          "type": "array",
+          "title": "Remote Devices",
+          "description": "Linux hosts to capture on over SSH, one entry per host with the interfaces to capture there, in parallel with the Interfaces above. The capture runs on the host with its own tcpdump and decodes here: nothing is installed there, and this machine needs only an ssh client and key or agent authentication. Rows carry the remote kernel's timestamps.",
+          "items": {
+            "title": "Remote Device",
+            "type": "object",
+            "properties": {
+              "remote_host": {
+                "type": "string",
+                "title": "Remote Host",
+                "description": "Hostname or IP of the Linux host to capture on, reached over SSH (may be a ~/.ssh/config alias)."
+              },
+              "interfaces": {
+                "type": "array",
+                "title": "Interfaces",
+                "description": "Interfaces of this host to capture, in parallel. Each is its own capture and its own SSH session.",
+                "minItems": 1,
+                "items": {
+                  "title": "Interface",
+                  "type": "object",
+                  "properties": {
+                    "interface": {
+                      "type": "string",
+                      "title": "Interface",
+                      "description": "Interface name on the remote host (eth0, enp3s0, can0, ...). 'any' is not supported.",
+                      "ui:placeholder": "eth0"
+                    },
+                    "name": {
+                      "type": "string",
+                      "title": "Name",
+                      "description": "Names this capture's branch in the signal tree. Defaults to <host>-<interface>. Dots, colons, '@' and '/' are replaced with '_' because they are catalog path separators. Every capture shares the one 'Packet' source, so each name must be unique across Interfaces and every Remote Device.",
+                      "ui:placeholder": "defaults to <host>-<interface>"
+                    },
+                    "filter": {
+                      "type": "string",
+                      "title": "Capture Filter",
+                      "description": "Optional. A pcap filter expression (for example 'udp port 30490' or 'not port 443'), applied on the remote host so only matching packets cross the link. The SSH session carrying the capture is always excluded.",
+                      "ui:placeholder": "all packets"
+                    }
+                  },
+                  "required": [
+                    "interface"
+                  ]
+                },
+                "default": []
+              },
+              "scl": {
+                "type": "string",
+                "title": "SCL File",
+                "description": "SCD or CID file describing the publishers on the segments this host captures. It applies to every interface listed for the host. With it, each control block's dataset members are named from the SCL (ldInst/lnName.doName.daName) and typed from it. Without it, members are named d00, d01, ... and typed from the wire. Give hosts that see the same control block the same file.",
+                "ui:widget": "file-picker",
+                "ui:options": {
+                  "accept": ".scd,.cid,.icd,.iid,.sed,.xml"
+                }
+              },
+              "sudo": {
+                "type": "boolean",
+                "title": "Use sudo",
+                "description": "Run the remote captures under sudo. Needs passwordless sudo for the SSH user on the host. Leave off when that user can already capture.",
+                "default": false,
+                "ui:widget": "toggle"
+              },
+              "ssh_user": {
+                "type": "string",
+                "title": "SSH User",
+                "description": "Username for the SSH connection (optional; falls back to your ssh config / current user)"
+              },
+              "ssh_port": {
+                "type": "integer",
+                "title": "SSH Port",
+                "description": "TCP port for the SSH connection",
+                "minimum": 1,
+                "maximum": 65535,
+                "default": 22
+              },
+              "ssh_key_path": {
+                "type": "string",
+                "title": "SSH Key File",
+                "description": "Path to a private key file for SSH authentication (optional)",
+                "ui:widget": "file-picker"
+              },
+              "ssh_host_key_policy": {
+                "type": "string",
+                "title": "SSH Host Key Policy",
+                "description": "How to treat the remote host's SSH host key. 'auto' trusts whatever key the host presents and records nothing, so a reimaged host (which comes back with a new key) reconnects with no manual step. 'strict' uses your own ~/.ssh/known_hosts: an unknown or changed key is reported and the capture does not start.",
+                "enum": [
+                  "auto",
+                  "strict"
+                ],
+                "default": "auto"
+              },
+              "ssh_extra_opts": {
+                "type": "string",
+                "title": "SSH Extra Options",
+                "description": "Additional ssh command-line options, space-separated (e.g. -J bastion). Placed before the options above; ssh honors the first -o it sees, so these win over the settings above."
+              }
+            },
+            "required": [
+              "remote_host",
+              "interfaces"
+            ]
+          },
+          "default": []
+        },
         "prefix": {
           "type": "string",
           "title": "Prefix",
@@ -152,7 +257,7 @@
         "replay_pcap": {
           "type": "string",
           "title": "Replay PCAP File",
-          "description": "Decode a .pcap/.pcapng file, optionally gzip or zstd compressed, instead of capturing live. This path opens no capture handle and needs no privileges, so it works on any machine; use it to analyze a capture someone sent you. Plays at the capture's original pace with timestamps shifted to start now. When set, the Interfaces list is ignored and the extension exits once the replay finishes. To try the extension without hardware, pick the bundled demo capture: the 'Demo Capture Path' action shows where it is.",
+          "description": "Decode a .pcap/.pcapng file, optionally gzip or zstd compressed, instead of capturing live. This path opens no capture handle and needs no privileges, so it works on any machine; use it to analyze a capture someone sent you. Plays at the capture's original pace with timestamps shifted to start now. When set, the Interfaces and Remote Devices lists are ignored and the extension exits once the replay finishes. To try the extension without hardware, pick the bundled demo capture: the 'Demo Capture Path' action shows where it is.",
           "ui:widget": "file-picker",
           "ui:options": {
             "accept": ".pcap,.pcapng,.gz,.zst"
