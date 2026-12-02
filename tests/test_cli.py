@@ -50,7 +50,10 @@ class TestAppMode:
         [decoder] = FakeDecoder.instances
         assert decoder.path == str(DEMO_PCAP)
         assert decoder.realtime is True and decoder.flushed
-        assert (decoder.kwargs["name"], decoder.kwargs["source"].name) == ("goose-demo", "IEC61850")
+        assert (decoder.kwargs["name"], decoder.kwargs["source"].name) == (
+            "goose-demo",
+            "IEC-61850",
+        )
 
     def test_replay_ignores_interfaces_and_takes_replay_scl(self, app_config, tmp_path: Path):
         scl = tmp_path / "station.scd"
@@ -76,6 +79,44 @@ class TestAppMode:
             "Capture on en1 ended: helper killed. Capture has stopped on all interfaces.",
         ]
         assert all(c.stopped for c in FakeCapture.instances)
+
+    def test_an_mms_server_keeps_running_after_the_last_capture_ends(
+        self, app_config, monkeypatch, caplog
+    ):
+        """And the other way round: the exit comes only once nothing is left."""
+
+        class Station:
+            name, polls, stopped = "ied", 0, False
+
+            def __init__(self, *_args) -> None:
+                pass
+
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                type(self).stopped = True
+
+            @property
+            def fatal(self) -> RuntimeError | None:
+                type(self).polls += 1
+                return RuntimeError("ied: no report control block X.") if self.polls > 2 else None
+
+        app_config["interfaces"] = [{"interface": "en0"}]
+        monkeypatch.setattr(app, "_install_shutdown", lambda _stop: None)
+        monkeypatch.setattr(app, "parse_servers", lambda _config: [object()])
+        monkeypatch.setattr(app, "MmsStation", Station)
+        monkeypatch.setattr(app, "Tree", lambda _source: None)
+        monkeypatch.setattr(app, "make_trace_source", lambda _prefix: None)
+        monkeypatch.setattr(FakeCapture, "is_active", False)
+        monkeypatch.setattr(FakeCapture, "error", "helper killed")
+        with pytest.raises(SystemExit, match="1"):
+            app.run_app_mode(False, None)
+        assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [
+            "Capture on en0 ended: helper killed",
+            "ied: no report control block X. Nothing is left running.",
+        ]
+        assert Station.stopped
 
     def test_nothing_configured_fails_with_one_line(self, app_config, caplog):
         with pytest.raises(SystemExit, match="1"):

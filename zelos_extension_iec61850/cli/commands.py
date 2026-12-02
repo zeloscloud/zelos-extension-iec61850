@@ -243,6 +243,11 @@ def browse_cmd(host: str, port: int) -> None:
 @click.option(
     "--read", "reads", multiple=True, help="Polled read as REF or REF=SECONDS (default 1 s)."
 )
+@click.option(
+    "--write-block-settings",
+    is_flag=True,
+    help="Set the extension's own triggers and integrity period on each block.",
+)
 @_prefix_option
 @_file_option
 def mms_cmd(
@@ -250,6 +255,7 @@ def mms_cmd(
     port: int,
     reports: tuple[str, ...],
     reads: tuple[str, ...],
+    write_block_settings: bool,
     prefix: str,
     file: Path | None,
 ) -> None:
@@ -266,8 +272,9 @@ def mms_cmd(
         ref, _, interval = item.rpartition("=") if "=" in item else (item, "", "1")
         polled.append({"ref": ref, "interval_s": interval})
     try:
+        server = {"host": host, "port": port, "reports": list(reports), "reads": polled}
         servers = parse_servers(
-            {"servers": [{"host": host, "port": port, "reports": list(reports), "reads": polled}]}
+            {"servers": [{**server, "write_block_settings": write_block_settings}]}
         )
     except ConfigError as exc:
         raise click.ClickException(str(exc)) from exc

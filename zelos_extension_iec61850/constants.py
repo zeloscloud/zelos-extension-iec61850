@@ -7,7 +7,7 @@ import zelos_sdk
 #: Default trace source (`advanced.prefix`): one tree for the station. Control
 #: blocks sit in the IEC 61850 model as `<prefix>/<LD>/LLN0/GO/<gcb>`, per-frame
 #: rows at `<prefix>/<name>/goose`.
-DEFAULT_PREFIX = "IEC61850"
+DEFAULT_PREFIX = "IEC-61850"
 
 #: The extension's logs land at `<prefix>/log`, so no name may be `log`.
 RESERVED_NAMES = ("log",)
