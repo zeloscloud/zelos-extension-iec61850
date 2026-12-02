@@ -581,7 +581,7 @@ dev = [
 requires-dist = [
     { name = "open61850", specifier = "==0.9.15" },
     { name = "rich-click", specifier = ">=1.8.0" },
-    { name = "zelos-packet", specifier = "==0.1.1" },
+    { name = "zelos-packet", specifier = "==0.1.2" },
     { name = "zelos-sdk", specifier = ">=0.0.13" },
 ]
 
@@ -595,16 +595,16 @@ dev = [
 
 [[package]]
 name = "zelos-packet"
-version = "0.1.1"
+version = "0.1.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "zelos-sdk" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e6/e4/1f746e81d8429353d6b98390a9c7e095114d32026e4a90d886e648ea43d9/zelos_packet-0.1.1-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:fc62bcf05147cb3b9af0ba9ee0cfcb102dd5481da937b45d7a289b83ba931e65", size = 8066627, upload-time = "2026-11-30T16:47:39.066Z" },
-    { url = "https://files.pythonhosted.org/packages/bd/08/7f711d9504888768686911b5753f971b45a1d5de6ea956ad1fc11f217318/zelos_packet-0.1.1-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:7b35a760fdb9724b4982037039ba9938e9cad850da8d70ad97a928a53cade7f3", size = 8744489, upload-time = "2026-11-30T16:47:41.036Z" },
-    { url = "https://files.pythonhosted.org/packages/ca/25/2cd9aeaf9ca20f824497852b2e77e0f3be376775d96c1f2bf0a71c124d84/zelos_packet-0.1.1-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:25312cf6518a0a62ba51d04ae71cf313d9723e95a31b4b12fd892c33c7a255d6", size = 9778133, upload-time = "2026-11-30T16:47:43.001Z" },
-    { url = "https://files.pythonhosted.org/packages/34/8c/e963054dae79c9d97b606704ecb7e41409ca560a06bdf9bee78868d65c75/zelos_packet-0.1.1-cp310-abi3-win_amd64.whl", hash = "sha256:147f7c7f3572d48ccbb3b3a90d3fbdcd459255933e44b7214b7c67b2eb118f7a", size = 8739934, upload-time = "2026-11-30T16:47:44.721Z" },
+    { url = "https://files.pythonhosted.org/packages/98/8e/27996da0ef8bc0fbeda7980b1646f7eac552b870626a565f9decdf51e443/zelos_packet-0.1.2-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:b22611f5508450d2e9d56cd4a2a64307f442b37aef7a7f5ab93fc03e5c5cea04", size = 8082972, upload-time = "2026-12-02T21:41:01.162Z" },
+    { url = "https://files.pythonhosted.org/packages/ed/2a/89e6a1ad109e0501430d022ec68b2b7ec9b88eca7025f77583b574f933ee/zelos_packet-0.1.2-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:6265c2706df71fb5ba96ad5aaa011ae7cbfddbc8500886f7cd7213e32223b835", size = 8759363, upload-time = "2026-12-02T21:41:02.596Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/ca/43b6ed573fb6b7fa58810bec6eab7ab2b528d9af4ecb5617127cb0b20cf0/zelos_packet-0.1.2-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:b7e815114c6bc15d4c98aa96c084f86d57f4fc9dc372e1b2d44390f9efacf796", size = 9795940, upload-time = "2026-12-02T21:41:04.245Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/90/b5d61c03976e44dd211cbce80c7d3e89f5e6e59ff0d368dc1cdd8582f4a4/zelos_packet-0.1.2-cp310-abi3-win_amd64.whl", hash = "sha256:decd24ab0425059b9f3212af87d2acca8f5cddb84cdf48052a5bf13c4f8d4d7e", size = 8762233, upload-time = "2026-12-02T21:41:06.156Z" },
 ]
 
 [[package]]
