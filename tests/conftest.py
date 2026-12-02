@@ -108,6 +108,67 @@ class FakeCapture:
         ]
 
 
+class FakeSshCapture:
+    """The real ``SshPacketCapture`` signature, spelled out for the same reason
+    as :class:`FakeCapture`. Never runs ssh."""
+
+    instances: list[FakeSshCapture] = []
+    is_active = True
+    error = None
+    metrics = FakeCapture.metrics
+    goose_control_blocks = FakeCapture.goose_control_blocks
+
+    def __init__(
+        self,
+        host,
+        interface,
+        *,
+        ssh_user=None,
+        ssh_port=22,
+        ssh_key_path=None,
+        ssh_host_key_policy="auto",
+        ssh_extra_opts=None,
+        sudo=False,
+        filter=None,
+        snaplen=0,
+        stats_interval=1.0,
+        source_name="Packet",
+        name=None,
+        log_frames=True,
+        stored_frame_bytes=256,
+        source=None,
+        someip_sd_port=None,
+        someip_ports=None,
+        doip_port=None,
+        arxml=None,
+        signal_source=None,
+        pdu_source=None,
+        goose=False,
+        scl=None,
+        v2g=False,
+        tls_keylog=None,
+    ):
+        self.kwargs = {k: v for k, v in locals().items() if k != "self"}
+        self.started = self.stopped = False
+        FakeSshCapture.instances.append(self)
+
+    def start(self) -> None:
+        if self.kwargs["host"] == "refused":
+            raise FakeCapturePermissionError(
+                "ssh capture refused:eth0 did not start: sudo was refused on refused"
+            )
+        self.started = True
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def stats(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            packets_read=7, bytes_read=700, packets_truncated=0, kernel_packets=None,
+            kernel_drops=None, reconnects=1, connected=True,
+        )  # fmt: skip
+
+
 class FakeDecoder:
     """Counts the records in a pcap so replay tests assert something real.
 
@@ -176,6 +237,7 @@ FAKE_REMEDIATION = "fake native remediation: do the thing"
 def make_fake_module(*, capture_cls=FakeCapture) -> SimpleNamespace:
     return SimpleNamespace(
         PacketCapture=capture_cls,
+        SshPacketCapture=FakeSshCapture,
         PacketDecoder=FakeDecoder,
         CapturePermissionError=FakeCapturePermissionError,
         list_interfaces=lambda: [
@@ -195,6 +257,7 @@ def install_fake(monkeypatch, *, capture_cls=FakeCapture) -> SimpleNamespace:
     from zelos_extension_iec61850 import capture as capture_mod
 
     FakeCapture.instances.clear()
+    FakeSshCapture.instances.clear()
     FakeDecoder.instances.clear()
     module = make_fake_module(capture_cls=capture_cls)
     monkeypatch.setattr(pkg, "module", lambda: module)
