@@ -1,5 +1,5 @@
 name = "IEC-61850"
-version = "0.4.0"
+version = "0.4.1"
 description = "IEC 61850 station bus: GOOSE from every control block on a segment, live or from a pcap, and IED data over MMS reports and reads"
 author = "Zelos"
 repository = "https://github.com/zeloscloud/zelos-extension-iec61850"
