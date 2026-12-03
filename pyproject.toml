@@ -30,7 +30,7 @@ dependencies = [
     "zelos-packet==0.1.1",
     # Pure-Python MMS client (Apache-2.0, stdlib only). Exact pin: pre-1.0, minor
     # versions may change the API, and `mms.py` is the only module importing it.
-    "open61850==0.9.15",
+    "open61850==0.9.32",
 ]
 
 [project.scripts]
