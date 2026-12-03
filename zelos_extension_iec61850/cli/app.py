@@ -159,7 +159,7 @@ def run_sessions(
         ended: set[int] = set()
         while not stop_event.wait(0.5):
             gone = [
-                (id(s), f"Capture on {s.config.interface} ended: {reason}")
+                (id(s), f"Capture on {s.config.label} ended: {reason}")
                 for s in started
                 if (reason := s.failure())
             ]
@@ -228,10 +228,10 @@ def run_app_mode(demo_flag: bool, file: Path | None) -> None:
         _fail(str(exc))
     if not replay and not interfaces and not servers:
         _fail(
-            "Nothing to do: no interfaces or MMS servers are configured and no replay "
-            "file is set. Add an interface for GOOSE (run the 'List interfaces' action to "
-            "see what this machine has), add an MMS server, or set 'Replay PCAP File' to "
-            "decode a capture instead."
+            "Nothing to do: no interfaces, remote devices or MMS servers are configured and "
+            "no replay file is set. Add an interface for GOOSE (run the 'List interfaces' "
+            "action to see what this machine has), add a remote device, add an MMS server, "
+            "or set 'Replay PCAP File' to decode a capture instead."
         )
 
     output_file = resolve_output_file(file)
@@ -273,7 +273,8 @@ def run_app_mode(demo_flag: bool, file: Path | None) -> None:
         # crash, so this message is the fix.
         logger.error("%s\n\n%s", exc, exc.remediation)
         sys.exit(1)
-    except (ValueError, RuntimeError) as exc:
-        # A typo'd interface (ValueError) or a native capture failure
-        # (RuntimeError): one legible line.
+    except (ValueError, RuntimeError, PermissionError) as exc:
+        # A typo'd interface (ValueError), a native capture failure
+        # (RuntimeError) or a remote host's refusal (PermissionError): one
+        # legible line.
         _fail(str(exc))

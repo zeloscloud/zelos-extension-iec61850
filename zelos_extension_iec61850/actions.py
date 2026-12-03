@@ -174,7 +174,9 @@ def list_gocbs() -> dict[str, Any]:
 
 @action(
     "Get Status",
-    "Per-interface read-loop counters (packets_read, kernel_drops, decode_stall_ms) "
+    "Per-interface read-loop counters (packets_read, kernel_drops, decode_stall_ms; "
+    "for a remote device's interface remote_host, reconnects, connected, and "
+    "kernel_drops empty while the host has not reported it) "
     "and GOOSE decoder counters (goose_frames, goose_malformed, goose_gocbs, "
     "goose_stnum_gaps, goose_sqnum_gaps, goose_tal_expired, goose_schema_changes). "
     "kernel_drops climbing means the kernel buffer is too small; goose_tal_expired "

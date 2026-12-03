@@ -12,7 +12,7 @@ from zelos_extension_iec61850.cli import app
 from zelos_extension_iec61850.converter import convert_pcap, resolve_output
 from zelos_extension_iec61850.demo import DEMO_PCAP, generate
 
-from .conftest import FakeCapture, FakeDecoder
+from .conftest import FAKE_REMEDIATION, FakeCapture, FakeDecoder, FakeSshCapture
 
 
 class TestDemoCapture:
@@ -64,6 +64,27 @@ class TestAppMode:
         assert FakeCapture.instances == []
         [decoder] = FakeDecoder.instances
         assert decoder.kwargs["scl"] == [str(scl.resolve())]
+
+    def test_replay_ignores_remote_devices(self, app_config):
+        remote = {"remote_host": "edge-1", "interfaces": [{"interface": "eth0"}]}
+        app_config["advanced"] = {"replay_pcap": str(DEMO_PCAP), "remote_devices": [remote]}
+        app.run_app_mode(False, None)
+        assert FakeSshCapture.instances == [] and len(FakeDecoder.instances) == 1
+
+    def test_a_remote_start_failure_is_one_line_without_the_local_grant(
+        self, app_config, monkeypatch, caplog
+    ):
+        remote = {"remote_host": "refused", "sudo": True, "interfaces": [{"interface": "eth0"}]}
+        app_config["interfaces"] = [{"interface": "en0"}]
+        app_config["advanced"] = {"remote_devices": [remote]}
+        monkeypatch.setattr(app, "_install_shutdown", lambda _stop: None)
+        with pytest.raises(SystemExit, match="1"):
+            app.run_app_mode(False, None)
+        assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [
+            "ssh capture refused:eth0 did not start: sudo was refused on refused"
+        ]
+        assert FAKE_REMEDIATION not in caplog.text
+        assert all(c.stopped for c in FakeCapture.instances)
 
     def test_the_last_capture_ending_stops_the_rest_and_exits_non_zero(
         self, app_config, monkeypatch, caplog
