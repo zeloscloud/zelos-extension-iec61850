@@ -34,8 +34,9 @@ logger = logging.getLogger(__name__)
 #: Inclusion reasons as one bitmask, the values other 61850 stacks use.
 #: Reasons a value is new (data change, quality change, data update), or only repeated.
 _CHANGE, _SNAPSHOT = 1 | 2 | 4, 8 | 16
-#: An IED's `t` this close to where its report sits is taken as it is, ns.
-_AGREES_NS = 1_000_000_000
+#: An IED's `t` this close to where its report sits is taken as it is, ns: a report
+#: leaves up to its block's buffer time after the change; a time zone error is hours.
+_AGREES_NS = 10_000_000_000
 #: A live change is not placed further before its arrival than this, ns: the clock
 #: reading is stale then (the IED's clock stepped).
 _LIVE_LAG_NS = 5_000_000_000
@@ -64,6 +65,7 @@ _TYPES = {
     "bytes": _D.Binary,
     "str": _D.String,
     "time": _D.Int64,  # ns since the epoch, as the GOOSE `t`
+    "time-quality": _D.UInt8,  # as sent, as the GOOSE `t_quality`
 }
 #: After a data object's attributes: where the row came from.
 _PROVENANCE = (
@@ -79,6 +81,7 @@ _RCB_FIELDS = (
     ("entryID", _D.String),
     ("confRev", _D.UInt32),
     ("bufOvfl", _D.Boolean),
+    ("sqnum_gap", _D.Boolean),
     ("datSet", _D.String),
     ("n_included", _D.UInt32),
     ("reasons", _D.UInt8),
@@ -103,6 +106,7 @@ def parse_servers(config: dict) -> list[ServerConfig]:
                     (r.get("ref", ""), r.get("interval_s", 1.0)) for r in entry.get("reads") or []
                 ],
                 write_block_settings=bool(entry.get("write_block_settings")),
+                skip_buffered=bool((config.get("advanced") or {}).get("skip_buffered_reports")),
             )
         except (MmsError, TypeError, ValueError) as exc:
             raise ConfigError(f"{where}: {exc}") from exc
@@ -144,13 +148,14 @@ class Tree:
         self._lock = threading.Lock()
         self._owners: dict[str, str] = {}  # logical device -> server label
         self._fields: dict[tuple[str, str], tuple[str, str]] = {}  # (leaf, fc) -> (event, field)
+        self._times: set[tuple[str, str]] = set()  # (event, field): a (sub-)data object's `t`
         self._schemas: dict[str, tuple] = {}
         self._refused: set[tuple[str, str]] = set()  # (rcb, member) already warned about
         # rcb -> (when, our clock minus the IED's), ns: by TimeOfEntry, and by its data
-        # objects' `t`; and rcb -> event -> the last `t` a row was placed by.
+        # objects' `t`; and rcb -> (event, field) -> the last `t` a row was placed by.
         self._ahead: dict[str, deque[tuple[int, int]]] = {}
         self._behind: dict[str, deque[tuple[int, int]]] = {}
-        self._stamped: dict[str, dict[str, int]] = {}
+        self._stamped: dict[str, dict[tuple[str, str], int]] = {}
         self._held: dict[str, list[Report]] = {}  # rcb -> replayed reports awaiting `_ahead`
 
     def register(self, label: str, members: Iterable[Member], rcbs: Iterable[str]) -> None:
@@ -161,6 +166,7 @@ class Tree:
         """
         events: dict[str, dict[str, Any]] = {}
         placed: dict[tuple[str, str], tuple[str, str]] = {}
+        times: set[tuple[str, str]] = set()
         with self._lock:
             for member in members:
                 ld = member.reference.partition("/")[0]
@@ -178,7 +184,10 @@ class Tree:
                         field = f"{field}_{member.fc}"  # the same attribute under two FCs
                     fields[field] = _TYPES[kind]
                     placed[leaf, member.fc] = (event, field)
+                    if kind == "time" and leaf.endswith(".t"):
+                        times.add((event, field))
             self._fields.update(placed)
+            self._times.update(times)
             for event, fields in events.items():
                 self._declare(event, (*fields.items(), *_PROVENANCE))
             for rcb in rcbs:
@@ -236,24 +245,25 @@ class Tree:
         return rows
 
     def _changed_at(
-        self, report: Report, event: str, at: int, reason: int, stamp: tuple[int, bool] | None
+        self, report: Report, event: str, at: int, reason: int, stamp: tuple[int, bool, str] | None
     ) -> int:
         """Where a data object's row goes: a change, at the `t` the IED gave it.
 
         `t` as it is where the IED vouches for its clock and it agrees with the
-        report's own place within a second. Otherwise `t` read against our clock
+        report's own place within ten seconds. Otherwise `t` read against our clock
         on live changes of the same block, which keeps their order and spacing.
         A row without `t`, or one that repeats a value (integrity, general
         interrogation), stays with its report; so does one whose `t` is no newer
-        than the object's last, from an IED that does not stamp every change.
+        than the last from the same attribute, from an IED that does not stamp
+        every change. A `t` the IED flags ClockFailure never gets here.
         """
         if stamp is None or not stamp[0] or not reason & _CHANGE or reason & _SNAPSHOT:
             return at
-        t, clock_ok = stamp
+        t, clock_ok, field = stamp
         last = self._stamped.setdefault(report.rcb, {})
-        if event in last and t <= last[event]:
+        if (event, field) in last and t <= last[event, field]:
             return at
-        last[event] = t
+        last[event, field] = t
         if not report.replayed:
             _sample(self._behind, report.rcb, report.rx_ns, report.rx_ns - t)
         if clock_ok and abs(at - t) <= _AGREES_NS:
@@ -268,7 +278,9 @@ class Tree:
     def _write(self, report: Report) -> int:
         rows: dict[str, dict[str, Any]] = {}
         reasons: dict[str, int] = {}
-        stamps: dict[str, tuple[int, bool]] = {}  # event -> its data object's t, and clock_ok
+        # event -> its data object's t, and clock_ok. A composed object (WYE, DEL, SEQ) is
+        # one simultaneous measurement, its sub-objects stamped alike: the newest of theirs.
+        stamps: dict[str, tuple[int, bool, str]] = {}  # with the field it came from
         for entry in report.entries:
             if entry.error:
                 # The IED sent an access error in place of the value: say so once.
@@ -287,8 +299,12 @@ class Tree:
                 if value is not None:
                     rows.setdefault(event, {})[field] = value
                     reasons[event] = reasons.get(event, 0) | reason
-                    if field == "t":
-                        stamps[event] = (value, entry.clock_ok)
+                    if (
+                        (event, field) in self._times
+                        and not entry.clock_failed  # recorded, places nothing
+                        and (event not in stamps or value > stamps[event][0])
+                    ):
+                        stamps[event] = (value, entry.clock_ok, field)
         at = report.rx_ns
         ahead = _reading(self._ahead, report.rcb, report.rx_ns)
         if report.replayed and report.time_ns and ahead is not None:
@@ -306,6 +322,7 @@ class Tree:
             "entryID": report.entry_id.hex() if report.entry_id is not None else None,
             "confRev": report.conf_rev,
             "bufOvfl": report.buf_ovfl,
+            "sqnum_gap": report.sqnum_gap,
             "datSet": report.data_set,
             "n_included": len(report.entries),
             "reasons": sum(
@@ -340,7 +357,9 @@ class MmsStation:
         self._thread: threading.Thread | None = None
         self._state = "stopped"
         self._blocks: list[str] = []
-        self._counts = {"connects": 0, "reports": 0, "reads": 0, "rows": 0}
+        self._counts = dict.fromkeys(
+            ("connects", "reports", "reads", "rows", "sqnum_gaps", "buffer_overflows"), 0
+        )
         self._last_error = ""
         self._last_rx = 0.0
 
@@ -430,6 +449,8 @@ class MmsStation:
 
     def _on_report(self, report: Report) -> None:
         self._counts["reports"] += 1
+        self._counts["sqnum_gaps"] += bool(report.sqnum_gap)
+        self._counts["buffer_overflows"] += bool(report.buf_ovfl)
         self._counts["rows"] += self.tree.log_report(report)
         self._last_rx = time.monotonic()
 

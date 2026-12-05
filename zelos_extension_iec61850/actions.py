@@ -181,7 +181,8 @@ def list_gocbs() -> dict[str, Any]:
     "climbing with no gaps means a publisher is late, not lost. status is error "
     "when a capture has ended or an MMS server has failed. Per MMS server: state "
     "(connecting, connected, reconnecting, failed), the enabled report control "
-    "blocks, connects, reports, reads, rows, and the last error.",
+    "blocks, connects, reports, reads, rows, sqnum_gaps and buffer_overflows (reports "
+    "the IED skipped or dropped), and the last error.",
     read_only=True,
 )
 def get_status() -> dict[str, Any]:

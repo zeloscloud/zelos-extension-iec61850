@@ -24,7 +24,11 @@ class TestSchema:
     def test_empty_config_gets_the_defaults(self, tmp_path: Path):
         config = load(tmp_path, {})
         assert config["interfaces"] == []
-        assert config["advanced"] == {"prefix": "IEC-61850", "log_level": "INFO"}
+        assert config["advanced"] == {
+            "prefix": "IEC-61850",
+            "skip_buffered_reports": False,
+            "log_level": "INFO",
+        }
 
     def test_shipped_config_json_validates(self, tmp_path: Path):
         shipped = json.loads((REPO_ROOT / "config.json").read_text())

@@ -11,20 +11,32 @@ import queue
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from open61850.data import BitStringData, FloatData, StructureData, TimestampData
-from open61850.mms import ObjectName
+from open61850.data import (
+    BitStringData,
+    FloatData,
+    IntData,
+    StructureData,
+    TimestampData,
+)
+from open61850.mms import ObjectName, rcb
+from open61850.mms.types import PrimitiveType
 from open61850.server import IedModel, MmsServer
 
+from zelos_extension_iec61850 import mms
 from zelos_extension_iec61850.mms import (
+    MmsError,
     Report,
     ServerConfig,
     Session,
+    _clock_failed,
     _clock_ok,
+    _flatten,
     _restore_owed,
     run_with_reconnect,
 )
@@ -203,6 +215,85 @@ def test_a_buffered_block_resumes_after_a_dropped_link(server: MmsServer, loop) 
     server.model.set(f"{WATT}[MX]", 4.5)
     live = got.get(timeout=2)
     assert (live.entries[0].value, live.replayed) == (4.5, False)
+    assert not any(r.sqnum_gap for r in (*missed, gi, live))  # sqNum starts over with the block
+
+
+def test_skipping_starts_a_buffered_block_after_its_newest_entry(
+    server: MmsServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The entry written is the block's newest, once: `resume` then holds it as started. The
+    write is what is checked: this server sends nothing it buffered on a plain enable."""
+    config = ServerConfig("127.0.0.1", server.port)
+    with Session(config, timeout=2.0) as first:  # a block buffers from its first enabling on
+        first.enable_reports([BRCB], write=True)
+        first.close(restore=False)
+    server.model.set(f"{WATT}[MX]", 7.5)  # with no client: buffered
+
+    asked, enable = [], rcb.enable
+    monkeypatch.setattr(
+        rcb, "enable", lambda c, n, s: (asked.append(s.entry_id), enable(c, n, s))[1]
+    )
+    resume: dict = {}
+    with Session(config, timeout=2.0) as second:
+        domain, _, item = BRCB.partition("/")
+        newest = second._client.read(ObjectName(f"{item}$EntryID", domain)).value
+        second.enable_reports([BRCB], resume=resume, skip=True)
+    assert any(newest) and asked == [newest] and resume == {BRCB: bytes(8)}
+
+
+def test_a_missed_report_is_flagged(
+    server: MmsServer, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session.enable_reports([URCB], integrity_period=0, write=True)
+    assert next_report(session).sqnum_gap is False  # the first after an enable never is
+    lost = iter([True])
+    monkeypatch.setattr(mms, "is_report", lambda _m: not next(lost, False))  # one lost on the way
+    flags = []
+    for value in (1.5, 2.5, 3.5):
+        server.model.set(f"{WATT}[MX]", value)
+        if value > 1.5:
+            flags.append(next_report(session).sqnum_gap)
+    assert flags == [True, False]
+
+
+def test_a_block_assigned_by_configuration_keeps_its_reservation(
+    server: MmsServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ResvTms -1: one that names another owner is left alone; otherwise it is enabled and
+    ResvTms never written. This server has no Owner and enforces no assignment: the Owner
+    is put in the status read, and the writes are what is checked."""
+    domain, _, item = BRCB.partition("/")
+    block = server.reports.controls[(domain, item)]
+    block.set_attr("ResvTms", IntData(-1))
+    config, read = ServerConfig("127.0.0.1", server.port), rcb.read_status
+    with monkeypatch.context() as patch, Session(config, timeout=2.0) as other:
+        theirs = lambda c, n: replace(read(c, n), owner=bytes([10, 9, 9, 9]))  # noqa: E731
+        patch.setattr(rcb, "read_status", theirs)
+        with pytest.raises(MmsError, match="assigned .* to 10.9.9.9") as refused:
+            other.enable_reports([BRCB])
+        assert not refused.value.retry and not block.enabled
+    triggers = block.attr("TrgOps")
+    with Session(config, timeout=2.0) as ours:
+        ours.enable_reports([BRCB], write=True)  # its settings are not ours to write either
+        assert block.enabled and block.attr("ResvTms").value == -1
+    assert not block.enabled and block.attr("ResvTms").value == -1
+    assert block.attr("TrgOps") == triggers
+
+
+def test_restore_leaves_a_block_another_client_holds(server: MmsServer) -> None:
+    """Disabling it would stop that client's reports. No write is attempted: this server
+    would refuse one."""
+    config = ServerConfig("127.0.0.1", server.port)
+    originals: dict = {}
+    with Session(config, timeout=2.0) as first:
+        first.enable_reports([BRCB], originals=originals, write=True)
+        first.close(restore=False)
+    with Session(config, timeout=2.0) as holder, Session(config, timeout=2.0) as late:
+        holder.enable_reports([BRCB])
+        writes: list = []
+        late._client.write = lambda *a: writes.append(a)
+        late.restore(originals)
+    assert not writes and originals[BRCB]
 
 
 def test_a_silent_server_is_noticed_and_reconnected(
@@ -293,6 +384,10 @@ def test_a_time_stamp_is_vouched_for_whatever_else_its_object_holds() -> None:
 
     assert _clock_ok(measured(0x0A))
     assert not _clock_ok(measured(0x2A))  # ClockNotSynchronized
+    assert _clock_failed(measured(0x4A)) and not _clock_failed(measured(0x2A))
+    # The octet itself is a leaf beside the time.
+    utc = PrimitiveType("utc-time")
+    assert _flatten(TimestampData(datetime.fromtimestamp(1, UTC), 0x4A), utc) == [10**9, 0x4A]
     assert not _clock_ok(FloatData(1.5))  # no time stamp at all
 
 
