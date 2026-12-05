@@ -91,11 +91,12 @@ def test_a_report_becomes_one_row_per_data_object_and_one_for_the_block(server, 
     s = station(Tree(out), server.port, reports=[OBJ], reads=[(f"{IND}[ST]", 0.1)])
 
     gi = out.wait(POS, 1)[0]
-    assert out.schemas[POS] == ["stVal", "q", "t", *PROVENANCE]
+    assert out.schemas[POS] == ["stVal", "q", "t", "t_quality", *PROVENANCE]
     assert gi == {
         "stVal": 0,
         "q": 0,
         "t": 0,
+        "t_quality": 0,
         "src": "report",
         "rcb": OBJ,
         "rpt_sqnum": 0,
@@ -109,6 +110,7 @@ def test_a_report_becomes_one_row_per_data_object_and_one_for_the_block(server, 
 
     block = out.wait(f"{LD}/LLN0/RP/urcbObj01", 2)
     assert [(b["sqNum"], b["n_included"], b["reasons"]) for b in block] == [(0, 2, 16), (1, 1, 1)]
+    assert [b["sqnum_gap"] for b in block] == [False, False]
     assert block[0]["datSet"] == f"{LD}/LLN0$dsObj"
 
     assert out.wait(f"{LD}/GGIO1/Ind1", 2)[0] == {"stVal": False, "src": "read"}
@@ -158,11 +160,16 @@ def test_a_change_sits_at_the_time_stamp_the_ied_gave_it() -> None:
     )
 
     def placed(
-        tree: Tree, rx_ms: int, t_ms: int, reason: str = "data_change", ok: bool = True
+        tree: Tree,
+        rx_ms: int,
+        t_ms: int,
+        reason: str = "data_change",
+        ok: bool = True,
+        failed: bool = False,
     ) -> int:
         """Where the data object's row lands, ms, for a report arriving at rx_ms."""
         values = ((f"{pos}.stVal", 2), (f"{pos}.q", 0), (f"{pos}.t", t_ms * 10**6))
-        entry = ReportEntry(pos, "ST", None, (reason,), None, values, ok)
+        entry = ReportEntry(pos, "ST", None, (reason,), None, values, ok, failed)
         tree.log_report(Report(URCB, "r", rx_ms * 10**6, 0, None, None, None, None, None, (entry,)))
         return tree.source.at[-2] // 10**6  # its row, then the block's
 
@@ -175,6 +182,8 @@ def test_a_change_sits_at_the_time_stamp_the_ied_gave_it() -> None:
     synced = tree()
     assert placed(synced, 100_000, 99_960) == 99_960
     assert placed(synced, 102_000, 99_960, "integrity") == 102_000
+    # Its report held back 2 s by the block's buffer time: still `t`.
+    assert placed(synced, 104_000, 101_900) == 101_900
     # An hour behind and said so: two changes 200 ms apart stay 200 ms apart, however they arrive.
     behind = tree()
     assert placed(behind, 200_000, 200_000 - 3_600_005, ok=False) == 200_000
@@ -185,6 +194,13 @@ def test_a_change_sits_at_the_time_stamp_the_ied_gave_it() -> None:
     assert placed(behind, 320_000, 318_000 - 3_600_005, ok=False) == 320_000
     # Its clock then steps back an hour: nothing to place by, so with its report.
     assert placed(behind, 321_000, 321_000 - 7_200_000, ok=False) == 321_000
+    # A clock the IED says has failed: the row keeps `t` and sits with its report, and the
+    # stamp takes no part in placing the next change.
+    broken = tree()
+    assert placed(broken, 200_000, 200_000 - 3_600_005, ok=False) == 200_000
+    assert placed(broken, 200_500, 900_000_000, ok=False, failed=True) == 200_500
+    assert broken.source.rows[-2][1]["t"] == 900_000_000 * 10**6
+    assert placed(broken, 200_900, 200_700 - 3_600_005, ok=False) == 200_700
     # Vouched for, yet two hours off (a time zone): not believed as it is.
     assert placed(tree(), 300_000, 300_000 - 7_200_000) == 300_000
 
@@ -203,6 +219,24 @@ def test_a_change_reported_with_its_time_stamp_lands_on_it(server, station) -> N
     at = out.at[[i for i, (name, _) in enumerate(out.rows) if name == POS][1]]
     assert change["stVal"] == 2 and at == change["t"]
     assert abs(at - int(stamp.timestamp() * 1e9)) < 1_000_000
+
+
+def test_a_three_phase_change_lands_on_its_phases_time_stamp(server, station) -> None:
+    """A WYE is one measurement, its phases stamped alike: the row sits at their `t`."""
+    out = Recorder()
+    amps = f"{LD}/MMXU1/A"
+    station(Tree(out), server.port, reports=[f"{LD}/LLN0$RP$urcbWye01"])
+    out.wait(amps, 1)
+
+    stamp = datetime.now(UTC) - timedelta(milliseconds=40)
+    with server.model.batch():
+        server.model.set(f"{LD}/MMXU1.A.phsA.t[MX]", stamp)
+        server.model.set(f"{LD}/MMXU1.A.phsB.t[MX]", stamp)
+        server.model.set(f"{LD}/MMXU1.A.phsA.cVal.mag.f[MX]", 101.5)
+    change = out.wait(amps, 2)[1]
+    at = out.at[[i for i, (name, _) in enumerate(out.rows) if name == amps][1]]
+    assert change["phsA_cVal_mag_f"] == 101.5
+    assert at == change["phsA_t"] == change["phsB_t"]
 
 
 def test_a_block_the_server_lacks_stops_the_station_with_the_reason(server, station) -> None:

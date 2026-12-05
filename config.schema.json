@@ -167,6 +167,12 @@
             "accept": ".scd,.cid,.icd,.iid,.sed,.xml"
           }
         },
+        "skip_buffered_reports": {
+          "type": "boolean",
+          "title": "Skip Buffered Reports",
+          "description": "Off: a buffered report control block is enabled as it is, and what the IED sends from its buffer is recorded where the IED stamped it. On: at start, each buffered block is enabled after the newest entry it holds, so the trace starts at now and the IED keeps its entries. Changes made while a connection is down are recorded on reconnect either way.",
+          "default": false
+        },
         "log_level": {
           "type": "string",
           "title": "Log Level",

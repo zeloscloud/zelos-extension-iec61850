@@ -248,6 +248,11 @@ def browse_cmd(host: str, port: int) -> None:
     is_flag=True,
     help="Set the extension's own triggers and integrity period on each block.",
 )
+@click.option(
+    "--skip-buffered-reports",
+    is_flag=True,
+    help="Start each buffered block after the newest entry it holds.",
+)
 @_prefix_option
 @_file_option
 def mms_cmd(
@@ -256,6 +261,7 @@ def mms_cmd(
     reports: tuple[str, ...],
     reads: tuple[str, ...],
     write_block_settings: bool,
+    skip_buffered_reports: bool,
     prefix: str,
     file: Path | None,
 ) -> None:
@@ -274,7 +280,10 @@ def mms_cmd(
     try:
         server = {"host": host, "port": port, "reports": list(reports), "reads": polled}
         servers = parse_servers(
-            {"servers": [{**server, "write_block_settings": write_block_settings}]}
+            {
+                "servers": [{**server, "write_block_settings": write_block_settings}],
+                "advanced": {"skip_buffered_reports": skip_buffered_reports},
+            }
         )
     except ConfigError as exc:
         raise click.ClickException(str(exc)) from exc
