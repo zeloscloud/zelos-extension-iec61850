@@ -174,12 +174,15 @@ def list_gocbs() -> dict[str, Any]:
 
 @action(
     "Get Status",
-    "Per-interface read-loop counters (packets_read, kernel_drops, decode_stall_ms) "
+    "Per-interface read-loop counters (packets_read, kernel_drops, decode_stall_ms; "
+    "for a remote device's interface remote_host, reconnects, connected, and "
+    "kernel_drops empty while the host has not reported it) "
     "and GOOSE decoder counters (goose_frames, goose_malformed, goose_gocbs, "
     "goose_stnum_gaps, goose_sqnum_gaps, goose_tal_expired, goose_schema_changes). "
     "kernel_drops climbing means the kernel buffer is too small; goose_tal_expired "
     "climbing with no gaps means a publisher is late, not lost. status is error "
-    "when a capture has ended or an MMS server has failed. Per MMS server: state "
+    "when a capture has ended or an MMS server has failed, warning while a "
+    "remote link is down. Per MMS server: state "
     "(connecting, connected, reconnecting, failed), the enabled report control "
     "blocks, connects, reports, reads, rows, and the last error.",
     read_only=True,
@@ -206,6 +209,13 @@ def get_status() -> dict[str, Any]:
             "status": "error",
             "message": f"MMS server {', '.join(failed)} stopped: see its 'last_error'. "
             "Fix the configuration and restart the extension.",
+            "interfaces": rows,
+            "servers": servers,
+        }
+    if down := [str(r["name"]) for r in rows if r.get("connected") is False]:
+        return {
+            "status": "warning",
+            "message": f"Remote link down on {', '.join(down)}: not capturing, reconnecting.",
             "interfaces": rows,
             "servers": servers,
         }

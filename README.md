@@ -6,6 +6,7 @@ IEC 61850 GOOSE and MMS, in your Zelos workspace.
 - 🧩 **One event per control block**: `IEC-61850/<LD>/LLN0/GO/<gcb>`, the gocbRef as a path, with the header (`stNum`, `sqNum`, `t`, `timeAllowedtoLive`, `simulation`, `confRev`, ...) and every dataset member as a typed field
 - 📄 **Named by SCL**: add the station's `.scd`/`.cid` and members read `lnName_doName_daName`; without it they are `d00`, `d01`, ...
 - 🔌 **Read an IED over MMS**: reports (buffered and unbuffered) and polled reads land as one event per data object, `IEC-61850/<LD>/<LN>/<DO>`, in the same tree
+- 🌐 **Subscribe on a remote host**: a Linux host on the station bus captures over SSH and its control blocks land in the same tree
 - 🩺 **Health per control block**: per-frame `stnum_gap`, `sqnum_gap`, `tal_expired` flags, so a lost or late publisher shows up as a signal
 - 📁 **Open a pcap**: decode `.pcap`/`.pcapng`, plain or gzip/zstd compressed, with no privileges and no NIC
 - 🎛️ **Demo**: a bundled one-minute capture, for trying it without a substation
@@ -54,6 +55,21 @@ sudo /path/to/python -m zelos_packet install-helper
 - 🔁 Log out and back in, then restart the agent: a session's groups are fixed at login
 - ✅ `python -m zelos_packet status` says whether capture would work right now
 - 🪟 **Windows** needs [Npcap](https://npcap.com) instead (free, default options; 1.82 or newer keeps VLAN tags). On Intel I225-V/I226 NICs set **Packet Priority & VLAN** to **Disabled**, or tagged GOOSE loses its tag. The tree names an interface by its connection name (`Ethernet 5` -> `Ethernet_5`)
+
+## Remote devices
+
+To subscribe on another Linux host over SSH, add it under **Advanced > Remote Devices**, alone or beside local interfaces and MMS servers:
+
+```bash
+zelos extensions start zeloscloud.zelos-extension-iec61850 --config '{"advanced": {"remote_devices": [{"remote_host": "edge-1", "sudo": true, "scl": "station.scd", "interfaces": [{"interface": "eth0"}]}]}}'
+```
+
+- the host captures with its own tools, and the machine running the agent needs only an `ssh` client; the grant above is for that machine's own interfaces
+- authentication is by key or ssh agent; the SSH user must be able to capture, either directly or with **Use sudo** and passwordless sudo
+- only GOOSE crosses the link, tagged or not, and a **Capture Filter** narrows it further (by source or destination address; `vlan` is not accepted in it)
+- rows carry the remote kernel's timestamps; per-frame rows are under `<prefix>/<host>-<interface>/goose`
+- one **SCL File** per host names the members on every interface listed for it. A control block is one event in the tree, so hosts that see the same control block take the same file; with different files, the capture that sees the block second ends with an error
+- a lost link reconnects on its own and the capture resumes from there; `get_status` warns while it is down. A host that cannot be reached when the extension starts fails the start
 
 ## Try it without hardware
 
@@ -111,7 +127,7 @@ zelos extensions start zeloscloud.zelos-extension-iec61850 --config '{"servers":
 
 | Setting | Default | |
 | --- | --- | --- |
-| `interfaces[].interface` | – | NIC to subscribe on |
+| `interfaces[].interface` | – | NIC to subscribe on, on the machine running the agent |
 | `interfaces[].name` | interface name | Names this interface's branch in the tree |
 | `interfaces[].scl` | – | SCD/CID file to name and type dataset members by |
 | `servers[].host`, `port` | –, `102` | IED to read over MMS |
@@ -119,8 +135,17 @@ zelos extensions start zeloscloud.zelos-extension-iec61850 --config '{"servers":
 | `servers[].reports` | – | Report control blocks to reserve and enable: `LD/LLN0$RP$name01`, `LD/LLN0$BR$name01` |
 | `servers[].reads` | – | `{ref, interval_s}`: a data object or attribute read on an interval, `LD/LN.DO[FC]` |
 | `servers[].write_block_settings` | `false` | Set the extension's own trigger options, report options and integrity period on each block, and restore the IED's on stop. Off: blocks are enabled as the IED holds them |
+| `advanced.remote_devices[].remote_host` | – | Linux host to subscribe on: hostname, IPv4 address or `~/.ssh/config` alias |
+| `advanced.remote_devices[].interfaces[].interface` | – | NIC on that host |
+| `advanced.remote_devices[].interfaces[].name` | `<host>-<interface>` | Names this interface's branch in the tree |
+| `advanced.remote_devices[].interfaces[].filter` | – | pcap filter applied on the host, on top of the GOOSE filter |
+| `advanced.remote_devices[].scl` | – | SCD/CID file to name and type dataset members by, for every interface of the host |
+| `advanced.remote_devices[].sudo` | `false` | Run the host's captures under sudo (passwordless) |
+| `advanced.remote_devices[].ssh_user`, `ssh_port`, `ssh_key_path` | ssh's own; `22` | How to log in |
+| `advanced.remote_devices[].ssh_host_key_policy` | `auto` | `auto` accepts the host's key and records nothing; `strict` uses `~/.ssh/known_hosts` |
+| `advanced.remote_devices[].ssh_extra_opts` | – | Extra `ssh` options, e.g. `-J bastion` |
 | `advanced.prefix` | `IEC-61850` | Trace source, one tree for the station: data objects at `<prefix>/<LD>/<LN>/<DO>`, control blocks at `<prefix>/<LD>/LLN0/GO\|RP\|BR/<name>`, per-frame rows at `<prefix>/<name>/goose` |
-| `advanced.replay_pcap` | – | Decode this `.pcap`/`.pcapng` (plain or `.gz`/`.zst`) instead of capturing; plays once, then exits. `interfaces` is ignored |
+| `advanced.replay_pcap` | – | Decode this `.pcap`/`.pcapng` (plain or `.gz`/`.zst`) instead of capturing; plays once, then exits. `interfaces` and `remote_devices` are ignored |
 | `advanced.replay_scl` | – | SCD/CID file for the replayed capture's publishers |
 | `advanced.log_level` | `INFO` | |
 
@@ -131,7 +156,7 @@ zelos extensions start zeloscloud.zelos-extension-iec61850 --config '{"servers":
 | `IEC-61850/list_interfaces` | NICs on the machine running the agent |
 | `IEC-61850/check_permissions` | Can we capture? If not, the exact fix |
 | `IEC-61850/list_gocbs` | Every control block seen: goID, gocbRef, datSet, APPID, publisher, stNum/sqNum/confRev, members, alive |
-| `IEC-61850/get_status` | Per-interface capture and decoder counters (drops, malformed, gaps, expired); per MMS server its state, blocks, counts and last error |
+| `IEC-61850/get_status` | Per-interface capture and decoder counters (drops, malformed, gaps, expired), with reconnects for a remote device; per MMS server its state, blocks, counts and last error |
 | `IEC-61850/browse` | A server's logical devices, data sets and report control blocks, over MMS. Runs without the extension started |
 | `IEC-61850/convert_pcap` | Convert a pcap to `.trz`, optionally with an SCL. Runs without the extension started |
 | `IEC-61850/demo_capture_path` | Path of the bundled demo capture, for `advanced.replay_pcap`. Runs without the extension started |
