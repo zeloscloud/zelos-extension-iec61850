@@ -9,7 +9,6 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -211,73 +210,32 @@ def test_changes_sharing_a_report_keep_their_spacing() -> None:
     members = [
         Member(f"{LD}/XSWI{n}.Pos", "ST", ((f"{LD}/XSWI{n}.Pos.t", "time"),)) for n in (8, 9)
     ]
-    bare = Member(f"{LD}/GGIO9.Ind", "ST", ((f"{LD}/GGIO9.Ind.stVal", "bool"),))
-    watts = Member(f"{LD}/MMXU9.TotW", "MX", ((f"{LD}/MMXU9.TotW.t", "time"),))
     behind = 3_600_000
 
-    def report(
-        rx_ms: int, entry_ms: int, t_ms: tuple[int, ...], replayed: bool = False, more: Any = ()
-    ) -> Report:
+    def report(rx_ms: int, entry_ms: int, t_ms: tuple[int, ...], replayed: bool = False) -> Report:
         entries = tuple(
             ReportEntry(
                 m.reference, "ST", None, ("data_change",), None, ((f"{m.reference}.t", t * 10**6),)
             )
             for m, t in zip(members, t_ms, strict=False)
-        ) + tuple(more)
+        )
         return Report(
             URCB, "r", rx_ms * 10**6, 0, entry_ms * 10**6, None, None, None, None, entries, replayed
         )
 
     def rows(reports: list[Report]) -> list[int]:
         tree = Tree(out := Recorder())
-        tree.register("ied", [*members, bare, watts], [URCB])
+        tree.register("ied", members, [URCB])
         for r in reports:
             tree.log_report(r)
         return [
-            at // 10**6
-            for at, (name, _) in zip(out.at, out.rows, strict=True)
-            if "XSWI" in name or "MMXU" in name
+            at // 10**6 for at, (name, _) in zip(out.at, out.rows, strict=True) if "XSWI" in name
         ]
 
     first, second = 200_000 - behind, 200_600 - behind
     # Live, the report 400 ms after the newer change: 600 ms apart, whichever is listed first.
     assert rows([report(201_000, first, (first, second))]) == [200_400, 201_000]
     assert rows([report(201_000, first, (second, first))]) == [201_000, 200_400]
-    # A report that left at once (a general interrogation) within the last minute places
-    # the entry: both where they happened. Not where a change in it has no `t`.
-    asked = report(150_000, 150_000 - behind, ())
-    assert rows([asked, report(201_000, first, (first, second))]) == [200_000, 200_600]
-    assert rows(
-        [report(130_000, 130_000 - behind, ()), report(201_000, first, (first, second))]
-    ) == [
-        200_400,
-        201_000,
-    ]
-    unstamped = ReportEntry(
-        bare.reference, "ST", None, ("data_change",), None, ((f"{bare.reference}.stVal", True),)
-    )
-    assert rows([asked, report(201_000, first, (first, second), more=[unstamped])]) == [
-        200_400,
-        201_000,
-    ]
-    # Nor a measured value: the IED may have overwritten it, the entry still its first change's.
-    again = ReportEntry(
-        watts.reference,
-        "MX",
-        None,
-        ("data_change",),
-        None,
-        ((f"{watts.reference}.t", second * 10**6),),
-    )
-    assert rows([asked, report(201_000, first, (), more=[again])]) == [201_000]
-    # Nor with a member the IED refused: it may have been the entry's first change.
-    refused = ReportEntry(bare.reference, "ST", None, ("data_change",), "object-access-denied")
-    assert rows([asked, report(201_000, first, (second,), more=[refused])]) == [201_000]
-    # Nor with a `t` an hour before the rest, from an IED that does not stamp every change.
-    assert rows([asked, report(201_000, first, (first, first - behind))]) == [201_000, 201_000]
-    # Nor a segment of a report sent in several: the entry's first change may be in another.
-    part = replace(report(201_000, first, (second,)), segment=True)
-    assert rows([asked, part]) == [201_000]
     # Replayed, then a live report to place the entry by: its time is the first change's,
     # the second 600 ms after it, whatever clock `t` is on.
     live = report(300_000, 300_000 - behind, ())

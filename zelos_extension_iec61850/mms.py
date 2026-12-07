@@ -202,7 +202,6 @@ class Report:
     sqnum_gap: bool | None = (
         None  # `seq_num` skipped a value since the last report; None without it
     )
-    segment: bool = False  # one part of a report sent in several: `time_ns` is the whole entry's
 
 
 @dataclass(frozen=True)
@@ -250,7 +249,6 @@ class _Block:
             entries=tuple(entries),
             replayed=replayed,
             sqnum_gap=gap,
-            segment=bool(report.sub_seq_num or report.more_segments_follow),
         )
 
 
