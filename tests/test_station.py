@@ -9,6 +9,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -269,6 +270,9 @@ def test_changes_sharing_a_report_keep_their_spacing() -> None:
         ((f"{watts.reference}.t", second * 10**6),),
     )
     assert rows([asked, report(201_000, first, (), more=[again])]) == [201_000]
+    # Nor a segment of a report sent in several: the entry's first change may be in another.
+    part = replace(report(201_000, first, (second,)), segment=True)
+    assert rows([asked, part]) == [201_000]
     # Replayed, then a live report to place the entry by: its time is the first change's,
     # the second 600 ms after it, whatever clock `t` is on.
     live = report(300_000, 300_000 - behind, ())
