@@ -14,11 +14,12 @@ consumer may be waiting on, and reports are event-rate traffic.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import queue
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
@@ -28,6 +29,7 @@ from open61850.data import (
     BitStringData,
     BoolData,
     IntData,
+    OctetStringData,
     StructureData,
     TimestampData,
     UIntData,
@@ -130,10 +132,12 @@ class ServerConfig:
     label: str = ""  # defaults to the host, dots as underscores
     reports: list[str] = field(default_factory=list)  # LD/LLN0$BR$name or LD/LLN0.name
     reads: list[tuple[str, float]] = field(default_factory=list)  # (reference, interval s)
-    integrity_period: float = INTEGRITY_PERIOD_S  # seconds, 0 for none
+    integrity_period: float = INTEGRITY_PERIOD_S  # seconds, 0 for none; unbuffered blocks only
     #: Write this client's trigger options, report options and `integrity_period` to each
     #: block, and the IED's own back on close. Off: blocks are enabled as the IED holds them.
     write_block_settings: bool = False
+    #: On start, enable each buffered block after the newest entry it holds.
+    skip_buffered: bool = False
 
     def __post_init__(self) -> None:
         self.host = self.host.strip()
@@ -177,6 +181,7 @@ class ReportEntry:
     error: str | None = None
     values: Values = ()  # the member's leaves; empty on an access error
     clock_ok: bool = False  # it carries time stamps, none flagged unsynchronized or failed
+    clock_failed: bool = False  # one is flagged ClockFailure: its value is to be ignored
 
 
 @dataclass(frozen=True)
@@ -194,6 +199,10 @@ class Report:
     entry_id: bytes | None
     entries: tuple[ReportEntry, ...]
     replayed: bool = False  # buffered before the block was enabled: `time_ns` is when it happened
+    sqnum_gap: bool | None = (
+        None  # `seq_num` skipped a value since the last report; None without it
+    )
+    buf_tm_ns: int = 0  # the block's buffer time: how long a change may have waited to be sent
 
 
 @dataclass(frozen=True)
@@ -205,12 +214,16 @@ class _Block:
     types: tuple[MmsType, ...]
     #: Attributes this client changed, as the IED had them: written back on close.
     changed: dict[str, Any] = field(default_factory=dict)
+    assigned: bool = False  # reserved by the IED's configuration: ResvTms is not ours to write
+    buf_tm_ns: int = 0  # BufTm as the IED holds it
 
     @property
     def text(self) -> str:
         return f"{self.name.domain}/{self.name.item}"
 
-    def convert(self, report: _LibReport, rx_ns: int, replayed: bool = False) -> Report:
+    def convert(
+        self, report: _LibReport, rx_ns: int, replayed: bool = False, gap: bool | None = None
+    ) -> Report:
         entries = []
         for e in report.entries:
             # OptFlds data-reference is off: the inclusion index is the data set position.
@@ -219,8 +232,11 @@ class _Block:
             value = None if error else _plain(e.value)
             values = () if error else _values(member, self.types[e.index], e.value)
             reasons, clock_ok = _reasons(e.reason), not error and _clock_ok(e.value)
+            failed = not error and _clock_failed(e.value)
             entries.append(
-                ReportEntry(member.reference, member.fc, value, reasons, error, values, clock_ok)
+                ReportEntry(
+                    member.reference, member.fc, value, reasons, error, values, clock_ok, failed
+                )
             )
         return Report(
             rcb=self.text,
@@ -234,6 +250,8 @@ class _Block:
             entry_id=report.entry_id,
             entries=tuple(entries),
             replayed=replayed,
+            sqnum_gap=gap,
+            buf_tm_ns=self.buf_tm_ns,
         )
 
 
@@ -250,6 +268,7 @@ class Session:
         # Buffered blocks' RptIDs whose reports are still what they buffered: until their
         # GI arrives, or the monotonic time here passes.
         self._replaying: dict[str, float] = {}
+        self._seq: dict[str, int] = {}  # RptID -> the last sqNum since its block was enabled
         self._shared: set[tuple[str, str]] = set()  # block pairs already said to overlap
         self._queue: queue.Queue[Report] = queue.Queue()
         self._types: dict[Ref, tuple[Member, MmsType]] = {}
@@ -324,10 +343,11 @@ class Session:
         refs: Iterable[str],
         *,
         integrity_period: float = INTEGRITY_PERIOD_S,
-        resume: Mapping[str, bytes] | None = None,
+        resume: dict[str, bytes] | None = None,
         originals: dict[str, dict[str, Any]] | None = None,
         write: bool = False,
         noted: set[tuple[str, str]] | None = None,
+        skip: bool = False,
     ) -> list[str]:
         """Reserve and enable report control blocks; their MMS references, in order.
 
@@ -342,9 +362,14 @@ class Session:
         then sends only what it buffered since. An IED that no longer holds that
         entry sends all it holds.
 
+        `skip` starts a buffered block not yet in `resume` after the newest entry
+        it holds, read from the block: its reports start at now, and the IED keeps
+        its entries. The block then goes in `resume` as started, all zeros.
+
         `write` sets this client's own instead: data change, quality change,
-        integrity every `integrity_period` seconds (0 for none) and general
-        interrogation, with the report options the rows need. They are written
+        general interrogation and, on an unbuffered block, integrity every
+        `integrity_period` seconds (0 for none), with the report options the rows
+        need; a buffered block gets no integrity period. They are written
         only where they differ, which empties a buffered block, and `close()`
         writes the IED's own values back. `originals` carries those values across
         sessions, so a block re-enabled after a lost connection is still restored
@@ -352,9 +377,10 @@ class Session:
         said to report the same data.
         """
         originals = {} if originals is None else originals
+        resume = {} if resume is None else resume
         self._shared = self._shared if noted is None else noted
         enabled = [
-            self._enable(ref, integrity_period, resume or {}, originals, write) for ref in refs
+            self._enable(ref, integrity_period, resume, originals, write, skip) for ref in refs
         ]
         self._warn_shared()
         return enabled
@@ -402,7 +428,10 @@ class Session:
             try:
                 if restore:
                     self._restore(client, block.name, block.changed)
-                _rcb.disable(client, block.name)
+                if block.assigned:
+                    client.write(_attribute(block.name, "RptEna"), BoolData(False))
+                else:
+                    _rcb.disable(client, block.name)
             except (MmsConnectionError, MmsTimeout, OSError) as exc:
                 logger.info("%s: %s not released: %s", self._where, block.text, exc)
                 break
@@ -446,18 +475,40 @@ class Session:
         assert self._client is not None
         for text, changed in originals.items():
             domain, _, item = text.partition("/")
+            name = ObjectName(item, domain)
+            if not changed:
+                continue
             try:
-                self._restore(self._client, ObjectName(item, domain), changed)
-            except _LibError as exc:  # another client's by now
-                logger.warning("%s: %s keeps this client's settings: %s", self._where, text, exc)
+                # Another client's by now: disabling it would stop that client's reports.
+                why = self._held(_rcb.read_status(self._client, name))
+                if why is None:
+                    self._restore(self._client, name, changed)
+            except _LibError as exc:
+                why = str(exc)
+            if why:
+                logger.warning("%s: %s keeps this client's settings: %s", self._where, text, why)
+
+    def _held(self, status: _rcb.RcbStatus) -> str | None:
+        """Why the block is not this client's to write to; None when it may be taken."""
+        assert self._client is not None
+        local = self._client.local_address
+        if status.reserved_by_configuration and not status.rpt_ena:
+            owner = _owner(status.owner)
+            if owner is None or owner == local:
+                return None  # ours, or the IED does not say whose: its answer decides
+            return f"assigned by the IED's configuration to {owner}"
+        if status.free or status.available_to(local):
+            return None
+        return f"in use ({status.describe()})"
 
     def _enable(
         self,
         ref: str,
         integrity_period: float,
-        resume: Mapping[str, bytes],
+        resume: dict[str, bytes],
         originals: dict[str, dict[str, Any]],
         write: bool,
+        skip: bool,
     ) -> str:
         found = []
         for name in _rcb_names(ref):
@@ -477,15 +528,24 @@ class Session:
         status = found[0]
         block_name = status.rcb
         text = f"{block_name.domain}/{block_name.item}"
-        assert self._client is not None
-        if not (status.free or status.available_to(self._client.local_address)):
+        assigned = bool(status.reserved_by_configuration and not status.rpt_ena)
+        if why := self._held(status):
             raise MmsError(
-                f"{self._where}: {text} is in use ({status.describe()}). Free it on the "
-                "IED or use another instance of the block.",
-                retry=True,
+                f"{self._where}: {text} is {why}. Free it on the IED or use another "
+                "instance of the block.",
+                retry=not assigned,  # an assignment does not lapse
             )
         if not status.dat_set:
             raise MmsError(f"{self._where}: {text} has no data set (DatSet is empty).")
+        if assigned and write:
+            # Unreserved, a settings write could empty a buffer another client relies on.
+            write = False
+            logger.info(
+                "%s: %s is reserved by the IED's configuration: enabled as the IED holds it, "
+                "its settings are not written.",
+                self._where,
+                text,
+            )
         typed = [self._typed(m) for m in self.dataset_members(_dat_set(status))]
         members = tuple(m for m, _ in typed)
         rpt_id = status.rpt_id or text  # 8-1: an empty RptID reports as the block's reference
@@ -494,12 +554,15 @@ class Session:
                 f"{self._where}: {text} and {other.text} share RptID {rpt_id!r}, so their "
                 "reports cannot be told apart. Enable one of them."
             )
-        intg_pd_ms = round(integrity_period * 1000)
-        trg, opt, intg = self._call(
+        # None on a buffered block: the IED buffers its snapshots too while this client
+        # is away, and they would take the room of the changes.
+        intg_pd_ms = 0 if "$BR$" in block_name.item else round(integrity_period * 1000)
+        # A disabled block's EntryID is its newest entry; all zeros, an empty buffer.
+        fresh = skip and "$BR$" in block_name.item and text not in resume
+        attributes = ("TrgOps", "OptFlds", "IntgPd", "BufTm", *(("EntryID",) if fresh else ()))
+        trg, opt, intg, buf, *newest = self._call(
             f"reading {text}",
-            lambda c: c.read_many(
-                [_attribute(block_name, a) for a in ("TrgOps", "OptFlds", "IntgPd")]
-            ),
+            lambda c: c.read_many([_attribute(block_name, a) for a in attributes]),
         )
         # An attribute already as wanted is not written: a write may purge a BRCB's buffer.
         same_trg = isinstance(trg, BitStringData) and TrgOps.from_bitstring(trg) == TRG_OPS
@@ -529,25 +592,51 @@ class Session:
         ):
             if not same and isinstance(value, BitStringData | IntData | UIntData):
                 changed.setdefault(attribute, value)
-        self._blocks[rpt_id] = _Block(block_name, members, tuple(t for _, t in typed), changed)
+        if assigned:
+            settings = replace(settings, resv_tms=None)  # refused on such a block
+        buf_tm_ns = buf.value * 1_000_000 if isinstance(buf, IntData | UIntData) else 0
+        self._blocks[rpt_id] = _Block(
+            block_name, members, tuple(t for _, t in typed), changed, assigned, buf_tm_ns
+        )
         after = resume.get(text)
+        if fresh and isinstance(newest[0], OctetStringData):
+            after = newest[0].value
 
         def enable(client: MmsClient) -> None:
+            self._seq.pop(rpt_id, None)  # sqNum starts over
             if "$BR$" in block_name.item and gi and marked:
                 # What the block buffered comes first, resumed or not, then the GI.
                 self._replaying[rpt_id] = time.monotonic() + REPLAY_S
-            if after:
+            if after and any(after):  # all zeros would ask for every entry held
                 try:
-                    return _rcb.enable(client, block_name, replace(settings, entry_id=after))
+                    _rcb.enable(client, block_name, replace(settings, entry_id=after))
+                    if fresh:
+                        logger.info(
+                            "%s: %s starts after its newest entry %s.",
+                            self._where,
+                            text,
+                            after.hex(),
+                        )
+                    return
                 except _rcb.RcbError as exc:
                     if exc.attribute != "EntryID":
                         raise
-                    logger.warning(
-                        "%s: %s no longer holds entry %s; changes older than its buffer are lost.",
-                        self._where,
-                        text,
-                        after.hex(),
-                    )
+                    if fresh:
+                        logger.info(
+                            "%s: %s refused its newest entry %s: enabled as it is, so what "
+                            "it buffered may follow.",
+                            self._where,
+                            text,
+                            after.hex(),
+                        )
+                    else:
+                        logger.warning(
+                            "%s: %s no longer holds entry %s; changes older than its buffer "
+                            "are lost.",
+                            self._where,
+                            text,
+                            after.hex(),
+                        )
             _rcb.enable(client, block_name, settings)
 
         try:
@@ -556,7 +645,8 @@ class Session:
             # A partial reservation lapses with the association (a BRCB after ResvTms).
             block = self._blocks.pop(rpt_id)
             cause = exc.__cause__
-            if isinstance(cause, _rcb.RcbError) and not exc.retry and self._client is not None:
+            refused = isinstance(cause, _rcb.RcbError) and (assigned or not exc.retry)
+            if refused and self._client is not None:
                 # The IED refused one write for good: undo the ones made before it.
                 done = _WRITE_ORDER[: _WRITE_ORDER.index(cause.attribute)]
                 try:
@@ -564,10 +654,19 @@ class Session:
                 except (_LibError, OSError) as failed:
                     logger.info("%s: %s not restored: %s", self._where, text, failed)
             self._replaying.pop(rpt_id, None)
+            if refused and assigned:
+                # No retry: each one would write to a block assigned to another client.
+                raise MmsError(
+                    f"{self._where}: {text} is assigned by the IED's configuration and the IED "
+                    f"refused this client ({cause}). Use the instance assigned to this machine."
+                ) from cause
             raise
         logger.info(
             "%s: enabled %s (RptID %s, %d members)", self._where, text, rpt_id, len(members)
         )
+        if fresh:
+            # Started: a reconnect resumes from the reports' EntryID, or enables as it is.
+            resume.setdefault(text, bytes(8))
         if not write:
             held = TrgOps.from_bitstring(trg) if isinstance(trg, BitStringData) else None
             if held and not (
@@ -598,9 +697,13 @@ class Session:
             if held and held.general_interrogation is False:
                 logger.info(
                     "%s: %s has no general-interrogation trigger: its values appear as "
-                    "they change.",
+                    "they change%s.",
                     self._where,
                     text,
+                    ", and what it buffered before it was enabled is placed where its reports "
+                    "arrive, not where it happened"
+                    if "$BR$" in block_name.item
+                    else "",
                 )
         return text
 
@@ -609,7 +712,13 @@ class Session:
             reference, fc = ref
             name = f"{reference}[{fc}]"
             mms_type = self._call(f"reading the type of {name}", lambda c: c.get_type(name))
-            leaves = tuple((".".join((reference, *path)), kind) for path, kind in _leaves(mms_type))
+            leaves = tuple(
+                (
+                    ".".join((reference, *path)) + ("_quality" if kind == "time-quality" else ""),
+                    kind,
+                )
+                for path, kind in _leaves(mms_type)
+            )
             self._types[ref] = Member(reference, fc, leaves), mms_type
         return self._types[ref]
 
@@ -658,7 +767,28 @@ class Session:
                     block.text,
                     REPLAY_S,
                 )
-            self._queue.put(block.convert(report, time.time_ns(), replayed))
+            gap = None
+            if report.seq_num is not None:
+                last, self._seq[report.rpt_id] = self._seq.get(report.rpt_id), report.seq_num
+                width = 65536 if "$BR$" in block.name.item else 256
+                # A segmented report repeats its sqNum.
+                gap = last is not None and report.seq_num != (last + 1) % width
+                gap = gap and not (report.seq_num == last and bool(report.sub_seq_num))
+                if gap:
+                    logger.warning(
+                        "%s: %s sqNum went from %d to %d: reports were missed.",
+                        self._where,
+                        block.text,
+                        last,
+                        report.seq_num,
+                    )
+            if report.buf_ovfl:
+                logger.warning(
+                    "%s: %s says its buffer overflowed: changes before this report are lost.",
+                    self._where,
+                    block.text,
+                )
+            self._queue.put(block.convert(report, time.time_ns(), replayed, gap))
         except Exception:
             logger.exception("%s: dropped a report that does not decode", self._where)
 
@@ -815,6 +945,7 @@ def _run(
                 originals=originals,
                 write=config.write_block_settings,
                 noted=noted,
+                skip=config.skip_buffered,
             )
             polls = [[0.0, ref, interval] for ref, interval in config.reads]
             for _, ref, _ in polls:
@@ -890,6 +1021,13 @@ def browse(host: str, port: int = DEFAULT_PORT, *, timeout: float = DEFAULT_TIME
     return out
 
 
+def _owner(owner: bytes | None) -> str | None:
+    """A block's Owner as an address; None when all zero, absent or not an address."""
+    if not owner or not any(owner) or len(owner) not in (4, 16):
+        return None
+    return str(ipaddress.ip_address(owner))
+
+
 def _attribute(rcb: ObjectName, attribute: str) -> ObjectName:
     return ObjectName(f"{rcb.item}${attribute}", rcb.domain)
 
@@ -946,7 +1084,8 @@ def _kind(mms_type: PrimitiveType) -> str:
 
 
 def _leaves(mms_type: MmsType, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], str]]:
-    """Every primitive below `mms_type` as ``(path, kind)``, in wire order."""
+    """Every primitive below `mms_type` as ``(path, kind)``, in wire order. A UtcTime
+    is two: the time, then its TimeQuality octet under the same path."""
     if isinstance(mms_type, StructureType):
         return [leaf for name, t in mms_type.components for leaf in _leaves(t, (*path, name))]
     if isinstance(mms_type, ArrayType):
@@ -954,6 +1093,8 @@ def _leaves(mms_type: MmsType, path: tuple[str, ...] = ()) -> list[tuple[tuple[s
         return [leaf for i in range(mms_type.count) for leaf in _leaves(element, (*path, str(i)))]
     if not isinstance(mms_type, PrimitiveType):
         raise ValueError(f"{'.'.join(path) or 'it'} has a named type ({mms_type})")
+    if mms_type.kind == "utc-time":
+        return [(path, "time"), (path, "time-quality")]
     return [(path, _kind(mms_type))]
 
 
@@ -966,6 +1107,8 @@ def _flatten(data: Any, mms_type: MmsType) -> list[Any]:
         parts, types = getattr(data, "elements", None), [mms_type.element] * mms_type.count
     elif isinstance(data, StructureData | ArrayData) or not isinstance(mms_type, PrimitiveType):
         raise ValueError("a structure where the type has a primitive")
+    elif mms_type.kind == "utc-time":
+        return [_leaf(data, "time"), getattr(data, "quality", None)]
     else:
         return [_leaf(data, _kind(mms_type))]
     if parts is None or len(parts) != len(types):
@@ -986,6 +1129,12 @@ def _clock_ok(data: Any) -> bool:
     (IEC 61850-7-2) without ClockFailure (0x40) or ClockNotSynchronized (0x20)."""
     stamps = list(_time_qualities(data))
     return bool(stamps) and not any(q & 0x60 for q in stamps)
+
+
+def _clock_failed(data: Any) -> bool:
+    """Whether a time stamp in `data` is flagged ClockFailure (0x40): IEC 61850-7-2
+    has its value ignored."""
+    return any(q & 0x40 for q in _time_qualities(data))
 
 
 def _time_qualities(data: Any) -> Iterator[int]:

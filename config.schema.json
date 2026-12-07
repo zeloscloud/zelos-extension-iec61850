@@ -121,7 +121,7 @@
           "write_block_settings": {
             "type": "boolean",
             "title": "Write Block Settings",
-            "description": "Off: each block is enabled as the IED holds it, the way a station client uses a configured block, and a buffered block keeps what it recorded before the extension connected. On: the extension sets its own trigger options (data change, quality change, a 2 s integrity period, general interrogation) and report options, and restores the IED's when it stops. Use it for an IED whose blocks have no triggers configured; writing them empties a buffered block.",
+            "description": "Off: each block is enabled as the IED holds it, the way a station client uses a configured block, and a buffered block keeps what it recorded before the extension connected. On: the extension sets its own trigger options (data change, quality change, general interrogation, and a 2 s integrity period on unbuffered blocks) and report options, and restores the IED's when it stops. Use it for an IED whose blocks have no triggers configured; writing them empties a buffered block.",
             "default": false
           }
         },
@@ -166,6 +166,12 @@
           "ui:options": {
             "accept": ".scd,.cid,.icd,.iid,.sed,.xml"
           }
+        },
+        "skip_buffered_reports": {
+          "type": "boolean",
+          "title": "Skip Buffered Reports",
+          "description": "Off: a buffered report control block is enabled as it is, and what the IED sends from its buffer is recorded where the IED stamped it. On: at start, each buffered block is enabled after the newest entry it holds, so the trace starts at now and the IED keeps its entries. Changes made while a connection is down are recorded on reconnect either way.",
+          "default": false
         },
         "log_level": {
           "type": "string",
