@@ -273,6 +273,8 @@ def test_changes_sharing_a_report_keep_their_spacing() -> None:
     # Nor with a member the IED refused: it may have been the entry's first change.
     refused = ReportEntry(bare.reference, "ST", None, ("data_change",), "object-access-denied")
     assert rows([asked, report(201_000, first, (second,), more=[refused])]) == [201_000]
+    # Nor with a `t` an hour before the rest, from an IED that does not stamp every change.
+    assert rows([asked, report(201_000, first, (first, first - behind))]) == [201_000, 201_000]
     # Nor a segment of a report sent in several: the entry's first change may be in another.
     part = replace(report(201_000, first, (second,)), segment=True)
     assert rows([asked, part]) == [201_000]

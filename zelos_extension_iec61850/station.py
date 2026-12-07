@@ -262,8 +262,9 @@ class Tree:
         value, none refused: an IED may overwrite a measured value that changes
         again while its report waits, so its `t` is not the entry's; nor for a
         segment of a report sent in several, which need not hold the entry's first
-        change. Live also by the least delayed change of the block, this report's
-        included.
+        change; nor where its `t` are more than ten seconds apart, one of them not
+        a change of this entry. Live also by the least delayed change of the block,
+        this report's included.
         Either way changes sharing a report keep their order and spacing.
         A row without `t`, or one that repeats a value (integrity, general
         interrogation), stays with its report; so does one whose `t` is no newer
@@ -292,7 +293,8 @@ class Tree:
             ahead = _reading(self._ahead, report.rcb, rx)
             stamped = all(e in changed for e, r in reasons.items() if r & _CHANGE)
             status = all(e.fc == "ST" and not e.error for e in report.entries)
-            whole = stamped and status and not report.segment
+            together = max(t for t, _ in changed.values()) - earliest <= _AGREES_NS
+            whole = stamped and status and together and not report.segment
             if report.time_ns and ahead is not None and whole:
                 ours.append(report.time_ns + ahead - earliest)
         lo, hi = (at, at + _AGREES_NS) if report.replayed else (rx - _LIVE_LAG_NS, rx)
