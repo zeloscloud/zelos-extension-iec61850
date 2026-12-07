@@ -202,6 +202,7 @@ class Report:
     sqnum_gap: bool | None = (
         None  # `seq_num` skipped a value since the last report; None without it
     )
+    buf_tm_ns: int = 0  # the block's buffer time: how long a change may have waited to be sent
 
 
 @dataclass(frozen=True)
@@ -214,6 +215,7 @@ class _Block:
     #: Attributes this client changed, as the IED had them: written back on close.
     changed: dict[str, Any] = field(default_factory=dict)
     assigned: bool = False  # reserved by the IED's configuration: ResvTms is not ours to write
+    buf_tm_ns: int = 0  # BufTm as the IED holds it
 
     @property
     def text(self) -> str:
@@ -249,6 +251,7 @@ class _Block:
             entries=tuple(entries),
             replayed=replayed,
             sqnum_gap=gap,
+            buf_tm_ns=self.buf_tm_ns,
         )
 
 
@@ -556,8 +559,8 @@ class Session:
         intg_pd_ms = 0 if "$BR$" in block_name.item else round(integrity_period * 1000)
         # A disabled block's EntryID is its newest entry; all zeros, an empty buffer.
         fresh = skip and "$BR$" in block_name.item and text not in resume
-        attributes = ("TrgOps", "OptFlds", "IntgPd", *(("EntryID",) if fresh else ()))
-        trg, opt, intg, *newest = self._call(
+        attributes = ("TrgOps", "OptFlds", "IntgPd", "BufTm", *(("EntryID",) if fresh else ()))
+        trg, opt, intg, buf, *newest = self._call(
             f"reading {text}",
             lambda c: c.read_many([_attribute(block_name, a) for a in attributes]),
         )
@@ -591,8 +594,9 @@ class Session:
                 changed.setdefault(attribute, value)
         if assigned:
             settings = replace(settings, resv_tms=None)  # refused on such a block
+        buf_tm_ns = buf.value * 1_000_000 if isinstance(buf, IntData | UIntData) else 0
         self._blocks[rpt_id] = _Block(
-            block_name, members, tuple(t for _, t in typed), changed, assigned
+            block_name, members, tuple(t for _, t in typed), changed, assigned, buf_tm_ns
         )
         after = resume.get(text)
         if fresh and isinstance(newest[0], OctetStringData):

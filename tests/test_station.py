@@ -9,6 +9,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -166,11 +167,13 @@ def test_a_change_sits_at_the_time_stamp_the_ied_gave_it() -> None:
         reason: str = "data_change",
         ok: bool = True,
         failed: bool = False,
+        buffer_s: int = 0,
     ) -> int:
         """Where the data object's row lands, ms, for a report arriving at rx_ms."""
         values = ((f"{pos}.stVal", 2), (f"{pos}.q", 0), (f"{pos}.t", t_ms * 10**6))
         entry = ReportEntry(pos, "ST", None, (reason,), None, values, ok, failed)
-        tree.log_report(Report(URCB, "r", rx_ms * 10**6, 0, None, None, None, None, None, (entry,)))
+        report = Report(URCB, "r", rx_ms * 10**6, 0, None, None, None, None, None, (entry,))
+        tree.log_report(replace(report, buf_tm_ns=buffer_s * 10**9))
         return tree.source.at[-2] // 10**6  # its row, then the block's
 
     def tree() -> Tree:
@@ -203,6 +206,10 @@ def test_a_change_sits_at_the_time_stamp_the_ied_gave_it() -> None:
     assert placed(broken, 200_900, 200_700 - 3_600_005, ok=False) == 200_700
     # Vouched for, yet two hours off (a time zone): not believed as it is.
     assert placed(tree(), 300_000, 300_000 - 7_200_000) == 300_000
+    # A block that holds a change up to 30 s: `t` that long before its report is still `t`,
+    # and one 20 s after it is no more believed than without.
+    assert placed(tree(), 300_000, 270_000, buffer_s=30) == 270_000
+    assert placed(tree(), 300_000, 320_000, buffer_s=30) == 300_000
 
 
 def test_changes_sharing_a_report_keep_their_spacing() -> None:
@@ -212,16 +219,19 @@ def test_changes_sharing_a_report_keep_their_spacing() -> None:
     ]
     behind = 3_600_000
 
-    def report(rx_ms: int, entry_ms: int, t_ms: tuple[int, ...], replayed: bool = False) -> Report:
+    def report(
+        rx_ms: int, entry_ms: int, t_ms: tuple[int, ...], replayed: bool = False, buffer_s: int = 0
+    ) -> Report:
         entries = tuple(
             ReportEntry(
                 m.reference, "ST", None, ("data_change",), None, ((f"{m.reference}.t", t * 10**6),)
             )
             for m, t in zip(members, t_ms, strict=False)
         )
-        return Report(
+        made = Report(
             URCB, "r", rx_ms * 10**6, 0, entry_ms * 10**6, None, None, None, None, entries, replayed
         )
+        return replace(made, buf_tm_ns=buffer_s * 10**9)
 
     def rows(reports: list[Report]) -> list[int]:
         tree = Tree(out := Recorder())
@@ -254,6 +264,10 @@ def test_changes_sharing_a_report_keep_their_spacing() -> None:
         299_800,
         300_000,
     ]
+    # A block that holds changes longer: 6 s apart live, 12 s apart replayed, still apart.
+    assert rows([report(207_000, first, (first, first + 6_000), buffer_s=7)]) == [201_000, 207_000]
+    apart = report(300_000, first, (first, first + 12_000), replayed=True, buffer_s=30)
+    assert rows([apart, live]) == [200_000, 212_000]
 
 
 def test_a_change_reported_with_its_time_stamp_lands_on_it(server, station) -> None:

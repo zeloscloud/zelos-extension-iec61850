@@ -34,11 +34,12 @@ logger = logging.getLogger(__name__)
 #: Inclusion reasons as one bitmask, the values other 61850 stacks use.
 #: Reasons a value is new (data change, quality change, data update), or only repeated.
 _CHANGE, _SNAPSHOT = 1 | 2 | 4, 8 | 16
-#: An IED's `t` this close to where its report sits is taken as it is, ns: a report
-#: leaves up to its block's buffer time after the change; a time zone error is hours.
+#: An IED's `t` is taken as it is this close to where its report sits, ns, on top of
+#: the block's buffer time a change may wait to be sent: clocks that agree differ by
+#: seconds, a time zone error by hours.
 _AGREES_NS = 10_000_000_000
-#: A live change is not placed further before its arrival than this, ns: the clock
-#: reading is stale then (the IED's clock stepped).
+#: A live change is not placed further before its arrival than this, ns, on top of the
+#: block's buffer time: the clock reading is stale then (the IED's clock stepped).
 _LIVE_LAG_NS = 5_000_000_000
 #: A clock reading is the least of the samples this recent, ns, so it follows a clock
 #: that drifts or steps and forgets one odd report; and the most it keeps.
@@ -254,11 +255,13 @@ class Tree:
         """Where the rows go that a change's `t` places; the rest stay with the report.
 
         `t` as it is where the IED vouches for its clock and it agrees with the
-        report's own place within ten seconds. Otherwise `t` read against our clock.
-        Live: by the least delayed change of the block, this report's included, so
-        changes sharing a report keep their order and spacing. Replayed: an entry's
-        time is its first change's, so each sits as long after the entry's place as
-        its `t` is after the earliest in the report, up to ten seconds.
+        report's own place: within ten seconds, and the block's buffer time more on
+        the side a change may have waited (before a live report arrived, either side
+        of a replayed entry). Otherwise `t` read against our clock. Live: by the
+        least delayed change of the block, this report's included, so changes
+        sharing a report keep their order and spacing. Replayed: an entry's time is
+        its first change's, so each sits as long after the entry's place as its `t`
+        is after the earliest in the report, up to the buffer time and ten seconds.
         A row without `t`, or one that repeats a value (integrity, general
         interrogation), stays with its report; so does one whose `t` is no newer
         than the last from the same attribute, from an IED that does not stamp
@@ -280,13 +283,18 @@ class Tree:
             for t, _ in changed.values():
                 _sample(self._behind, report.rcb, rx, rx - t)
             ours = _reading(self._behind, report.rcb, rx)
+        waited = report.buf_tm_ns
+        after = _AGREES_NS + (waited if report.replayed else 0)  # `t` past the report's place
         placed: dict[str, int] = {}
         for event, (t, clock_ok) in changed.items():
-            if clock_ok and abs(at - t) <= _AGREES_NS:
+            if clock_ok and -after <= at - t <= _AGREES_NS + waited:
                 placed[event] = t
             elif ours is not None:
                 when = t + ours
-                near = (when - at <= _AGREES_NS) if report.replayed else (rx - when <= _LIVE_LAG_NS)
+                if report.replayed:
+                    near = when - at <= _AGREES_NS + waited
+                else:
+                    near = rx - when <= _LIVE_LAG_NS + waited
                 if near:
                     placed[event] = min(when, rx)
         return placed

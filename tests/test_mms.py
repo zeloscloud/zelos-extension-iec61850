@@ -23,6 +23,7 @@ from open61850.data import (
     IntData,
     StructureData,
     TimestampData,
+    UIntData,
 )
 from open61850.mms import ObjectName, rcb
 from open61850.mms.types import PrimitiveType
@@ -345,6 +346,14 @@ def test_a_block_gets_its_own_settings_back_on_close(server: MmsServer) -> None:
         second.enable_reports([URCB], originals=originals, write=True)
     with Session(config, timeout=2.0) as third:
         assert settings(third) == before
+
+
+def test_a_report_carries_its_blocks_buffer_time(server: MmsServer) -> None:
+    domain, item = URCB.split("/")
+    with Session(ServerConfig("127.0.0.1", server.port), timeout=2.0) as session:
+        session._client.write(ObjectName(f"{item}$BufTm", domain), UIntData(3000))
+        session.enable_reports([URCB], integrity_period=0, write=True)
+        assert session._next(2.0).buf_tm_ns == 3 * 10**9
 
 
 def test_write_mode_gives_a_buffered_block_no_integrity_period(server: MmsServer) -> None:
