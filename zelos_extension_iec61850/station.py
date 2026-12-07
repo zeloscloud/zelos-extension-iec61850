@@ -256,8 +256,9 @@ class Tree:
         `t` as it is where the IED vouches for its clock and it agrees with the
         report's own place within ten seconds. Otherwise `t` read against our clock.
         Live: by the least delayed change of the block, this report's included, so
-        changes sharing a report keep their order and spacing. Replayed: by the
-        block's live reports, where that lands within ten seconds of the entry's place.
+        changes sharing a report keep their order and spacing. Replayed: an entry's
+        time is its first change's, so each sits as long after the entry's place as
+        its `t` is after the earliest in the report, up to ten seconds.
         A row without `t`, or one that repeats a value (integrity, general
         interrogation), stays with its report; so does one whose `t` is no newer
         than the last from the same attribute, from an IED that does not stamp
@@ -274,7 +275,7 @@ class Tree:
             changed[event] = (t, clock_ok)
         rx = report.rx_ns
         if report.replayed:
-            ours = _reading(self._ahead, report.rcb, rx)
+            ours = at - min((t for t, _ in changed.values()), default=0)
         else:
             for t, _ in changed.values():
                 _sample(self._behind, report.rcb, rx, rx - t)
@@ -285,10 +286,7 @@ class Tree:
                 placed[event] = t
             elif ours is not None:
                 when = t + ours
-                if report.replayed:
-                    near = abs(when - at) <= _AGREES_NS
-                else:
-                    near = rx - when <= _LIVE_LAG_NS
+                near = (when - at <= _AGREES_NS) if report.replayed else (rx - when <= _LIVE_LAG_NS)
                 if near:
                     placed[event] = min(when, rx)
         return placed

@@ -236,17 +236,23 @@ def test_changes_sharing_a_report_keep_their_spacing() -> None:
     # Live, the report 400 ms after the newer change: 600 ms apart, whichever is listed first.
     assert rows([report(201_000, first, (first, second))]) == [200_400, 201_000]
     assert rows([report(201_000, first, (second, first))]) == [201_000, 200_400]
-    # Replayed, then a live report to read the clock by: where they happened.
+    # Replayed, then a live report to place the entry by: its time is the first change's,
+    # the second 600 ms after it, whatever clock `t` is on.
     live = report(300_000, 300_000 - behind, ())
-    assert rows([report(300_000, first, (first, second), replayed=True), live]) == [
+    for t in (first, 5_000):
+        assert rows([report(300_000, first, (t, t + 600), replayed=True), live]) == [
+            200_000,
+            200_600,
+        ]
+    # A minute after the first: with the entry. Never after the report arrived.
+    assert rows([report(300_000, first, (first, first + 60_000), replayed=True), live]) == [
         200_000,
-        200_600,
+        200_000,
     ]
-    # A `t` from some other clock, a minute off its entry of 5 s ago: with the entry.
-    entry = 295_000 - behind
-    assert rows([report(300_000, entry, (entry, entry + 60_000), replayed=True), live]) == [
-        295_000,
-        295_000,
+    late = 299_800 - behind
+    assert rows([report(300_000, late, (late, late + 600), replayed=True), live]) == [
+        299_800,
+        300_000,
     ]
 
 
