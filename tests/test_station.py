@@ -210,22 +210,25 @@ def test_changes_sharing_a_report_keep_their_spacing() -> None:
     members = [
         Member(f"{LD}/XSWI{n}.Pos", "ST", ((f"{LD}/XSWI{n}.Pos.t", "time"),)) for n in (8, 9)
     ]
+    bare = Member(f"{LD}/GGIO9.Ind", "ST", ((f"{LD}/GGIO9.Ind.stVal", "bool"),))
     behind = 3_600_000
 
-    def report(rx_ms: int, entry_ms: int, t_ms: tuple[int, ...], replayed: bool = False) -> Report:
+    def report(
+        rx_ms: int, entry_ms: int, t_ms: tuple[int, ...], replayed: bool = False, more: Any = ()
+    ) -> Report:
         entries = tuple(
             ReportEntry(
                 m.reference, "ST", None, ("data_change",), None, ((f"{m.reference}.t", t * 10**6),)
             )
             for m, t in zip(members, t_ms, strict=False)
-        )
+        ) + tuple(more)
         return Report(
             URCB, "r", rx_ms * 10**6, 0, entry_ms * 10**6, None, None, None, None, entries, replayed
         )
 
     def rows(reports: list[Report]) -> list[int]:
         tree = Tree(out := Recorder())
-        tree.register("ied", members, [URCB])
+        tree.register("ied", [*members, bare], [URCB])
         for r in reports:
             tree.log_report(r)
         return [
@@ -236,6 +239,23 @@ def test_changes_sharing_a_report_keep_their_spacing() -> None:
     # Live, the report 400 ms after the newer change: 600 ms apart, whichever is listed first.
     assert rows([report(201_000, first, (first, second))]) == [200_400, 201_000]
     assert rows([report(201_000, first, (second, first))]) == [201_000, 200_400]
+    # A report that left at once (a general interrogation) within the last minute places
+    # the entry: both where they happened. Not where a change in it has no `t`.
+    asked = report(150_000, 150_000 - behind, ())
+    assert rows([asked, report(201_000, first, (first, second))]) == [200_000, 200_600]
+    assert rows(
+        [report(130_000, 130_000 - behind, ()), report(201_000, first, (first, second))]
+    ) == [
+        200_400,
+        201_000,
+    ]
+    unstamped = ReportEntry(
+        bare.reference, "ST", None, ("data_change",), None, ((f"{bare.reference}.stVal", True),)
+    )
+    assert rows([asked, report(201_000, first, (first, second), more=[unstamped])]) == [
+        200_400,
+        201_000,
+    ]
     # Replayed, then a live report to place the entry by: its time is the first change's,
     # the second 600 ms after it, whatever clock `t` is on.
     live = report(300_000, 300_000 - behind, ())

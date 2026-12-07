@@ -254,11 +254,13 @@ class Tree:
         """Where the rows go that a change's `t` places; the rest stay with the report.
 
         `t` as it is where the IED vouches for its clock and it agrees with the
-        report's own place within ten seconds. Otherwise `t` read against our clock.
-        Live: by the least delayed change of the block, this report's included, so
-        changes sharing a report keep their order and spacing. Replayed: an entry's
-        time is its first change's, so each sits as long after the entry's place as
-        its `t` is after the earliest in the report, up to ten seconds.
+        report's own place within ten seconds. Otherwise `t` read against our clock,
+        the earliest reading that holds. By the entry: its time is its first
+        change's, so each sits as long after the entry's place as its `t` is after
+        the earliest in the report, up to ten seconds; all there is for a replayed
+        report, and on a live one only where every change in it is stamped. Live
+        also by the least delayed change of the block, this report's included.
+        Either way changes sharing a report keep their order and spacing.
         A row without `t`, or one that repeats a value (integrity, general
         interrogation), stays with its report; so does one whose `t` is no newer
         than the last from the same attribute, from an IED that does not stamp
@@ -273,22 +275,29 @@ class Tree:
                 continue
             last[event, field] = t
             changed[event] = (t, clock_ok)
+        if not changed:
+            return {}
         rx = report.rx_ns
+        earliest = min(t for t, _ in changed.values())
         if report.replayed:
-            ours = at - min((t for t, _ in changed.values()), default=0)
+            ours = [at - earliest]
         else:
             for t, _ in changed.values():
                 _sample(self._behind, report.rcb, rx, rx - t)
-            ours = _reading(self._behind, report.rcb, rx)
+            ours = [_reading(self._behind, report.rcb, rx)]
+            ahead = _reading(self._ahead, report.rcb, rx)
+            stamped = all(e in changed for e, r in reasons.items() if r & _CHANGE)
+            if report.time_ns and ahead is not None and stamped:
+                ours.append(report.time_ns + ahead - earliest)
+        lo, hi = (at, at + _AGREES_NS) if report.replayed else (rx - _LIVE_LAG_NS, rx)
         placed: dict[str, int] = {}
         for event, (t, clock_ok) in changed.items():
             if clock_ok and abs(at - t) <= _AGREES_NS:
                 placed[event] = t
-            elif ours is not None:
-                when = t + ours
-                near = (when - at <= _AGREES_NS) if report.replayed else (rx - when <= _LIVE_LAG_NS)
-                if near:
-                    placed[event] = min(when, rx)
+            elif (
+                when := min((t + o for o in ours if lo <= t + o <= hi), default=None)
+            ) is not None:
+                placed[event] = min(when, rx)
         return placed
 
     def _write(self, report: Report) -> int:
