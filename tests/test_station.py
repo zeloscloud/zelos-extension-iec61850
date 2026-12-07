@@ -211,6 +211,7 @@ def test_changes_sharing_a_report_keep_their_spacing() -> None:
         Member(f"{LD}/XSWI{n}.Pos", "ST", ((f"{LD}/XSWI{n}.Pos.t", "time"),)) for n in (8, 9)
     ]
     bare = Member(f"{LD}/GGIO9.Ind", "ST", ((f"{LD}/GGIO9.Ind.stVal", "bool"),))
+    watts = Member(f"{LD}/MMXU9.TotW", "MX", ((f"{LD}/MMXU9.TotW.t", "time"),))
     behind = 3_600_000
 
     def report(
@@ -228,11 +229,13 @@ def test_changes_sharing_a_report_keep_their_spacing() -> None:
 
     def rows(reports: list[Report]) -> list[int]:
         tree = Tree(out := Recorder())
-        tree.register("ied", [*members, bare], [URCB])
+        tree.register("ied", [*members, bare, watts], [URCB])
         for r in reports:
             tree.log_report(r)
         return [
-            at // 10**6 for at, (name, _) in zip(out.at, out.rows, strict=True) if "XSWI" in name
+            at // 10**6
+            for at, (name, _) in zip(out.at, out.rows, strict=True)
+            if "XSWI" in name or "MMXU" in name
         ]
 
     first, second = 200_000 - behind, 200_600 - behind
@@ -256,6 +259,16 @@ def test_changes_sharing_a_report_keep_their_spacing() -> None:
         200_400,
         201_000,
     ]
+    # Nor a measured value: the IED may have overwritten it, the entry still its first change's.
+    again = ReportEntry(
+        watts.reference,
+        "MX",
+        None,
+        ("data_change",),
+        None,
+        ((f"{watts.reference}.t", second * 10**6),),
+    )
+    assert rows([asked, report(201_000, first, (), more=[again])]) == [201_000]
     # Replayed, then a live report to place the entry by: its time is the first change's,
     # the second 600 ms after it, whatever clock `t` is on.
     live = report(300_000, 300_000 - behind, ())
