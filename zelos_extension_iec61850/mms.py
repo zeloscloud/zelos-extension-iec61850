@@ -132,7 +132,7 @@ class ServerConfig:
     label: str = ""  # defaults to the host, dots as underscores
     reports: list[str] = field(default_factory=list)  # LD/LLN0$BR$name or LD/LLN0.name
     reads: list[tuple[str, float]] = field(default_factory=list)  # (reference, interval s)
-    integrity_period: float = INTEGRITY_PERIOD_S  # seconds, 0 for none
+    integrity_period: float = INTEGRITY_PERIOD_S  # seconds, 0 for none; unbuffered blocks only
     #: Write this client's trigger options, report options and `integrity_period` to each
     #: block, and the IED's own back on close. Off: blocks are enabled as the IED holds them.
     write_block_settings: bool = False
@@ -364,8 +364,9 @@ class Session:
         its entries. The block then goes in `resume` as started, all zeros.
 
         `write` sets this client's own instead: data change, quality change,
-        integrity every `integrity_period` seconds (0 for none) and general
-        interrogation, with the report options the rows need. They are written
+        general interrogation and, on an unbuffered block, integrity every
+        `integrity_period` seconds (0 for none), with the report options the rows
+        need; a buffered block gets no integrity period. They are written
         only where they differ, which empties a buffered block, and `close()`
         writes the IED's own values back. `originals` carries those values across
         sessions, so a block re-enabled after a lost connection is still restored
@@ -550,7 +551,9 @@ class Session:
                 f"{self._where}: {text} and {other.text} share RptID {rpt_id!r}, so their "
                 "reports cannot be told apart. Enable one of them."
             )
-        intg_pd_ms = round(integrity_period * 1000)
+        # None on a buffered block: the IED buffers its snapshots too while this client
+        # is away, and they would take the room of the changes.
+        intg_pd_ms = 0 if "$BR$" in block_name.item else round(integrity_period * 1000)
         # A disabled block's EntryID is its newest entry; all zeros, an empty buffer.
         fresh = skip and "$BR$" in block_name.item and text not in resume
         attributes = ("TrgOps", "OptFlds", "IntgPd", *(("EntryID",) if fresh else ()))

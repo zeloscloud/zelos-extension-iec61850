@@ -347,6 +347,14 @@ def test_a_block_gets_its_own_settings_back_on_close(server: MmsServer) -> None:
         assert settings(third) == before
 
 
+def test_write_mode_gives_a_buffered_block_no_integrity_period(server: MmsServer) -> None:
+    """Its snapshots are buffered too while the client is away: they would push the changes out."""
+    with Session(ServerConfig("127.0.0.1", server.port), timeout=2.0) as session:
+        session.enable_reports([URCB, BRCB], write=True)
+        names = [ObjectName(f"{r.split('/')[1]}$IntgPd", r.split("/")[0]) for r in (URCB, BRCB)]
+        assert [p.value for p in session._client.read_many(names)] == [2000, 0]
+
+
 def test_a_block_is_enabled_as_the_ied_holds_it(
     server: MmsServer, caplog: pytest.LogCaptureFixture
 ) -> None:
