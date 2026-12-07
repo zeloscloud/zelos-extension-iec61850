@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from zelos_extension_iec61850 import decode, pkg
+from zelos_extension_iec61850 import actions, decode, pkg
 from zelos_extension_iec61850.capture import (
     CaptureDeniedError,
     CaptureSession,
@@ -58,7 +58,7 @@ def _ssh_session(host: str = "edge-1", **interface) -> CaptureSession:
 
 
 class TestSshCapture:
-    def test_start_status_stop(self, fake_packet):
+    def test_start_status_stop(self, fake_packet, monkeypatch):
         s = _ssh_session(filter="ether src 02:00:00:00:00:a1")
         s.start()
         assert FakeCapture.instances == []
@@ -84,6 +84,11 @@ class TestSshCapture:
         assert (status["reconnects"], status["connected"], status["goose_gocbs"]) == (1, True, 2)
         assert status["kernel_drops"] is None and "decode_stall_ms" not in status
         assert len(s.control_blocks()) == 1
+        monkeypatch.setattr(actions, "CAPTURES", {s.name: s})
+        assert actions.get_status()["status"] == "success"
+        capture.connected = False
+        result = actions.get_status()
+        assert result["status"] == "warning" and s.name in result["message"]
         s.stop()
         assert capture.started and capture.stopped
 
