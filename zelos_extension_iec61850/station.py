@@ -244,36 +244,54 @@ class Tree:
             rows += sum(self._write(r) for r in self._held.pop(rcb, ()))
         return rows
 
-    def _changed_at(
-        self, report: Report, event: str, at: int, reason: int, stamp: tuple[int, bool, str] | None
-    ) -> int:
-        """Where a data object's row goes: a change, at the `t` the IED gave it.
+    def _placed(
+        self,
+        report: Report,
+        at: int,
+        reasons: dict[str, int],
+        stamps: dict[str, tuple[int, bool, str]],
+    ) -> dict[str, int]:
+        """Where the rows go that a change's `t` places; the rest stay with the report.
 
         `t` as it is where the IED vouches for its clock and it agrees with the
-        report's own place within ten seconds. Otherwise `t` read against our clock
-        on live changes of the same block, which keeps their order and spacing.
+        report's own place within ten seconds. Otherwise `t` read against our clock.
+        Live: by the least delayed change of the block, this report's included, so
+        changes sharing a report keep their order and spacing. Replayed: by the
+        block's live reports, where that lands within ten seconds of the entry's place.
         A row without `t`, or one that repeats a value (integrity, general
         interrogation), stays with its report; so does one whose `t` is no newer
         than the last from the same attribute, from an IED that does not stamp
         every change. A `t` the IED flags ClockFailure never gets here.
         """
-        if stamp is None or not stamp[0] or not reason & _CHANGE or reason & _SNAPSHOT:
-            return at
-        t, clock_ok, field = stamp
         last = self._stamped.setdefault(report.rcb, {})
-        if (event, field) in last and t <= last[event, field]:
-            return at
-        last[event, field] = t
-        if not report.replayed:
-            _sample(self._behind, report.rcb, report.rx_ns, report.rx_ns - t)
-        if clock_ok and abs(at - t) <= _AGREES_NS:
-            return t
-        behind = _reading(self._behind, report.rcb, report.rx_ns)
-        if behind is not None:
-            when = min(t + behind, report.rx_ns)
-            if report.replayed or report.rx_ns - when <= _LIVE_LAG_NS:
-                return when
-        return at
+        changed: dict[str, tuple[int, bool]] = {}
+        for event, (t, clock_ok, field) in stamps.items():
+            if not t or not reasons[event] & _CHANGE or reasons[event] & _SNAPSHOT:
+                continue
+            if (event, field) in last and t <= last[event, field]:
+                continue
+            last[event, field] = t
+            changed[event] = (t, clock_ok)
+        rx = report.rx_ns
+        if report.replayed:
+            ours = _reading(self._ahead, report.rcb, rx)
+        else:
+            for t, _ in changed.values():
+                _sample(self._behind, report.rcb, rx, rx - t)
+            ours = _reading(self._behind, report.rcb, rx)
+        placed: dict[str, int] = {}
+        for event, (t, clock_ok) in changed.items():
+            if clock_ok and abs(at - t) <= _AGREES_NS:
+                placed[event] = t
+            elif ours is not None:
+                when = t + ours
+                if report.replayed:
+                    near = abs(when - at) <= _AGREES_NS
+                else:
+                    near = rx - when <= _LIVE_LAG_NS
+                if near:
+                    placed[event] = min(when, rx)
+        return placed
 
     def _write(self, report: Report) -> int:
         rows: dict[str, dict[str, Any]] = {}
@@ -312,9 +330,11 @@ class Tree:
         extra: dict[str, Any] = {"src": "report", "rcb": report.rcb}
         if report.seq_num is not None:
             extra["rpt_sqnum"] = report.seq_num
+        placed = self._placed(report, at, reasons, stamps)
         for event, row in rows.items():
-            when = self._changed_at(report, event, at, reasons[event], stamps.get(event))
-            self.source.log_at(when, event, {**row, **extra, "reason": reasons[event]})
+            self.source.log_at(
+                placed.get(event, at), event, {**row, **extra, "reason": reasons[event]}
+            )
         block = {
             "rptID": report.rpt_id,
             "sqNum": report.seq_num,

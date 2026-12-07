@@ -205,6 +205,51 @@ def test_a_change_sits_at_the_time_stamp_the_ied_gave_it() -> None:
     assert placed(tree(), 300_000, 300_000 - 7_200_000) == 300_000
 
 
+def test_changes_sharing_a_report_keep_their_spacing() -> None:
+    """An IED with no time sync, an hour behind, a 1 s buffer time: two changes 600 ms apart."""
+    members = [
+        Member(f"{LD}/XSWI{n}.Pos", "ST", ((f"{LD}/XSWI{n}.Pos.t", "time"),)) for n in (8, 9)
+    ]
+    behind = 3_600_000
+
+    def report(rx_ms: int, entry_ms: int, t_ms: tuple[int, ...], replayed: bool = False) -> Report:
+        entries = tuple(
+            ReportEntry(
+                m.reference, "ST", None, ("data_change",), None, ((f"{m.reference}.t", t * 10**6),)
+            )
+            for m, t in zip(members, t_ms, strict=False)
+        )
+        return Report(
+            URCB, "r", rx_ms * 10**6, 0, entry_ms * 10**6, None, None, None, None, entries, replayed
+        )
+
+    def rows(reports: list[Report]) -> list[int]:
+        tree = Tree(out := Recorder())
+        tree.register("ied", members, [URCB])
+        for r in reports:
+            tree.log_report(r)
+        return [
+            at // 10**6 for at, (name, _) in zip(out.at, out.rows, strict=True) if "XSWI" in name
+        ]
+
+    first, second = 200_000 - behind, 200_600 - behind
+    # Live, the report 400 ms after the newer change: 600 ms apart, whichever is listed first.
+    assert rows([report(201_000, first, (first, second))]) == [200_400, 201_000]
+    assert rows([report(201_000, first, (second, first))]) == [201_000, 200_400]
+    # Replayed, then a live report to read the clock by: where they happened.
+    live = report(300_000, 300_000 - behind, ())
+    assert rows([report(300_000, first, (first, second), replayed=True), live]) == [
+        200_000,
+        200_600,
+    ]
+    # A `t` from some other clock, a minute off its entry of 5 s ago: with the entry.
+    entry = 295_000 - behind
+    assert rows([report(300_000, entry, (entry, entry + 60_000), replayed=True), live]) == [
+        295_000,
+        295_000,
+    ]
+
+
 def test_a_change_reported_with_its_time_stamp_lands_on_it(server, station) -> None:
     """Through the real decode: the IED stamps the object 40 ms before the report leaves."""
     out = Recorder()
