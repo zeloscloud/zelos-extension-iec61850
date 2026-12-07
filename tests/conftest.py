@@ -162,10 +162,12 @@ class FakeSshCapture:
     def stop(self) -> None:
         self.stopped = True
 
+    connected = True
+
     def stats(self) -> SimpleNamespace:
         return SimpleNamespace(
             packets_read=7, bytes_read=700, packets_truncated=0, kernel_packets=None,
-            kernel_drops=None, reconnects=1, connected=True,
+            kernel_drops=None, reconnects=1, connected=self.connected,
         )  # fmt: skip
 
 

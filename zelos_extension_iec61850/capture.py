@@ -111,6 +111,16 @@ def _remote_interfaces(config: dict) -> list[tuple[Any, GooseConfig]]:
     # Parsed, so each entry yields one remote per interface, in order.
     pairs: list[tuple[Any, GooseConfig]] = []
     for entry in entries:
+        for iface in entry["interfaces"]:
+            where = f"remote_devices {entry['remote_host']}:{iface['interface']}"
+            if "scl" in iface:
+                raise ConfigError(f"{where}: scl is set on the host entry, not on an interface")
+            # `vlan` shifts the offsets of the GOOSE clause that follows it
+            if re.search(r"\bvlan\b", iface.get("filter") or ""):
+                raise ConfigError(
+                    f"{where}: the capture filter cannot use 'vlan'; "
+                    "tagged and untagged GOOSE are both captured"
+                )
         goose = decode.parse_goose(entry)
         pairs += [(next(remotes), goose) for _ in entry["interfaces"]]
     return pairs
@@ -299,8 +309,8 @@ class CaptureSession:
         """Arguments handed to ``SshPacketCapture``.
 
         The decode runs in this process, so the shared source is handed over.
-        The host's own filter narrows GOOSE and goes first: `vlan` shifts the
-        offsets of whatever follows it. The host's capture is promiscuous by
+        The host's own filter narrows GOOSE (`vlan` is refused in it at config
+        time). The host's capture is promiscuous by
         default; buffer size and agent exclusion are the local capture's.
         """
         kwargs = self.config.remote.capture_kwargs()

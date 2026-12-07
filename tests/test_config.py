@@ -67,6 +67,12 @@ class TestRemoteDevices:
         assert eth0.goose == eth1.goose == GooseConfig(scl=(str(scl.resolve()),))
         assert (eth1.remote.sudo, eth2.remote.sudo, eth2.goose) == (True, False, GooseConfig())
 
+    @pytest.mark.parametrize("interface", [{"scl": "station.scd"}, {"filter": "not vlan"}])
+    def test_a_remote_interface_takes_no_scl_and_no_vlan_filter(self, interface):
+        hosts = [device("edge-1", {"interface": "eth0", **interface})]
+        with pytest.raises(ConfigError, match="edge-1:eth0"):
+            parse_interfaces({"advanced": {"remote_devices": hosts}})
+
     def test_names_are_sanitized_and_unique_across_local_and_every_host(self):
         hosts = [device("10.0.0.5"), device("edge-2")]
         config = {"interfaces": [{"interface": "eth0"}], "advanced": {"remote_devices": hosts}}

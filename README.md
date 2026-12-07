@@ -66,10 +66,10 @@ zelos extensions start zeloscloud.zelos-extension-iec61850 --config '{"advanced"
 
 - the host captures with its own tools, and the machine running the agent needs only an `ssh` client; the grant above is for that machine's own interfaces
 - authentication is by key or ssh agent; the SSH user must be able to capture, either directly or with **Use sudo** and passwordless sudo
-- only GOOSE crosses the link, and a **Capture Filter** narrows it further
+- only GOOSE crosses the link, tagged or not, and a **Capture Filter** narrows it further (by source or destination address; `vlan` is not accepted in it)
 - rows carry the remote kernel's timestamps; per-frame rows are under `<prefix>/<host>-<interface>/goose`
-- one **SCL File** per host names the members on every interface listed for it. A control block is one event in the tree, so hosts that see the same control block take the same file
-- a lost link reconnects on its own and the capture resumes from there
+- one **SCL File** per host names the members on every interface listed for it. A control block is one event in the tree, so hosts that see the same control block take the same file; with different files, the capture that sees the block second ends with an error
+- a lost link reconnects on its own and the capture resumes from there; `get_status` warns while it is down. A host that cannot be reached when the extension starts fails the start
 
 ## Try it without hardware
 
@@ -135,7 +135,7 @@ zelos extensions start zeloscloud.zelos-extension-iec61850 --config '{"servers":
 | `servers[].reports` | – | Report control blocks to reserve and enable: `LD/LLN0$RP$name01`, `LD/LLN0$BR$name01` |
 | `servers[].reads` | – | `{ref, interval_s}`: a data object or attribute read on an interval, `LD/LN.DO[FC]` |
 | `servers[].write_block_settings` | `false` | Set the extension's own trigger options, report options and integrity period on each block, and restore the IED's on stop. Off: blocks are enabled as the IED holds them |
-| `advanced.remote_devices[].remote_host` | – | Linux host to subscribe on: hostname, IP or `~/.ssh/config` alias |
+| `advanced.remote_devices[].remote_host` | – | Linux host to subscribe on: hostname, IPv4 address or `~/.ssh/config` alias |
 | `advanced.remote_devices[].interfaces[].interface` | – | NIC on that host |
 | `advanced.remote_devices[].interfaces[].name` | `<host>-<interface>` | Names this interface's branch in the tree |
 | `advanced.remote_devices[].interfaces[].filter` | – | pcap filter applied on the host, on top of the GOOSE filter |
