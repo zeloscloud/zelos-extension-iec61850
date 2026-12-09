@@ -43,7 +43,7 @@ _REPEAT_S = 60.0
 _SAID_MAX = 512
 _LEVELS = {"info": logging.INFO, "warning": logging.WARNING}
 #: The Station's states as the status action names them.
-_STATES = {"idle": "stopped", "lost": "reconnecting", "waiting_to_retry": "reconnecting"}
+_STATES = {"lost": "reconnecting", "waiting_to_retry": "reconnecting"}
 
 
 def client() -> Any:
@@ -208,7 +208,7 @@ class MmsStation:
                 name=config.name or None,
                 source=source,
             )
-        except (ValueError, OverflowError) as exc:
+        except ValueError as exc:
             raise ConfigError(f"MMS server {config.name or config.host}: {exc}") from exc
         self.name: str = self._station.name
         self._connected = False

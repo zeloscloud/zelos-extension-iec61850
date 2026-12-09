@@ -38,7 +38,6 @@ logger = logging.getLogger(__name__)
 #: `advanced` settings and their defaults. Everything here is global.
 ADVANCED_DEFAULTS: dict[str, Any] = {
     "prefix": DEFAULT_PREFIX,
-    "skip_buffered_reports": True,
     "log_level": "INFO",
 }
 
