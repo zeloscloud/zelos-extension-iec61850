@@ -16,7 +16,7 @@ import zelos_sdk
 from zelos_sdk.extensions import load_config
 from zelos_sdk.hooks.logging import TraceLoggingHandler
 
-from .. import ACTION_PREFIX, decode
+from .. import ACTION_PREFIX, decode, station
 from .. import actions as goose_actions
 from ..capture import (
     CaptureDeniedError,
@@ -31,13 +31,15 @@ from ..constants import DEFAULT_PREFIX, RESERVED_NAMES, name_error
 from ..converter import capture_stem
 from ..decode import GooseConfig, parse_goose
 from ..demo import DEMO_PCAP
-from ..mms import ServerConfig
-from ..station import MmsStation, Tree, parse_servers
+from ..station import ServerConfig, Stations, parse_servers
 
 logger = logging.getLogger(__name__)
 
 #: `advanced` settings and their defaults. Everything here is global.
-ADVANCED_DEFAULTS: dict[str, Any] = {"prefix": DEFAULT_PREFIX, "log_level": "INFO"}
+ADVANCED_DEFAULTS: dict[str, Any] = {
+    "prefix": DEFAULT_PREFIX,
+    "log_level": "INFO",
+}
 
 
 def resolve_advanced(config: dict) -> dict:
@@ -121,38 +123,34 @@ _ALL_CAPTURES_ENDED = "Capture has stopped on all interfaces."
 def run_sessions(
     configs: list[InterfaceConfig], prefix: str, servers: list[ServerConfig] | None = None
 ) -> None:
-    """Start every capture and MMS server, wait for shutdown, then stop them in
-    reverse order.
+    """Start every capture and MMS server, wait for shutdown, then stop the
+    servers and the captures.
 
-    A capture that ends while running, or an MMS server that cannot go on (a
-    block that does not exist, a refused setting), is one ERROR line; the rest
-    keep running. When the last one goes this raises, and the caller exits
+    A capture that ends while running is one ERROR line; the rest keep running.
+    An MMS server keeps retrying and says why in the log. When the last capture
+    goes and no server is configured this raises, and the caller exits
     non-zero. Unwinding (rather than `os._exit`) matters: the SDK's atexit hook
     drains the trace namespace and blocks until every queued event is delivered.
     """
     stop_event = threading.Event()
     _install_shutdown(stop_event)
     started: list[CaptureSession] = []
-    stations: list[MmsStation] = []
+    # Built before anything starts: a bad reference refuses the whole start.
+    stations = Stations(servers, make_trace_source(prefix)) if servers else Stations([])
     try:
         for cfg in configs:
             session = CaptureSession(cfg, prefix)
             session.start()
             started.append(session)
             goose_actions.CAPTURES[session.name] = session
-        if servers:
-            tree = Tree(make_trace_source(prefix))
-            for server in servers:
-                station = MmsStation(server, tree)
-                station.start()
-                stations.append(station)
-                goose_actions.SERVERS[station.name] = station
+        stations.start()
+        goose_actions.SERVERS.update({s.name: s for s in stations.all})
         logger.info(
             "Subscribed on %d interface%s, %d MMS server%s; waiting for stop",
             len(started),
             "s"[: len(started) != 1],
-            len(stations),
-            "s"[: len(stations) != 1],
+            len(stations.all),
+            "s"[: len(stations.all) != 1],
         )
         # Polled: on Windows a bare wait() is not interrupted by Ctrl+C, the
         # agent's stop signal, so the handler would never run.
@@ -163,19 +161,16 @@ def run_sessions(
                 for s in started
                 if (reason := s.failure())
             ]
-            gone += [(id(s), str(s.fatal).rstrip(".")) for s in stations if s.fatal]
             for key, message in gone:
                 if key in ended:
                     continue
                 ended.add(key)
-                if len(ended) == len(started) + len(stations):
+                if len(ended) == len(started) and not stations.all:
                     # Nothing left running: the caller logs this and exits non-zero.
-                    rest = "Nothing is left running." if stations else _ALL_CAPTURES_ENDED
-                    raise RuntimeError(f"{message}. {rest}")
+                    raise RuntimeError(f"{message}. {_ALL_CAPTURES_ENDED}")
                 logger.error("%s", message)
     finally:
-        for station in reversed(stations):
-            station.stop()
+        stations.stop()
         for session in reversed(started):
             session.stop()
         goose_actions.CAPTURES.clear()
@@ -237,12 +232,14 @@ def run_app_mode(demo_flag: bool, file: Path | None) -> None:
     output_file = resolve_output_file(file)
     init_sdk(prefix)
     # One legible refusal before a writer or capture exists; the CLI refuses in
-    # CaptureSession.start / make_decoder. MMS alone needs no decoder.
-    if replay or interfaces:
-        try:
+    # CaptureSession.start / make_decoder / Stations. MMS alone needs no decoder.
+    try:
+        if replay or interfaces:
             decode.require()
-        except RuntimeError as exc:
-            _fail(str(exc))
+        if servers:
+            station.client()
+    except RuntimeError as exc:
+        _fail(str(exc))
     logger.info("Trace prefix: %s", prefix)
 
     if replay:

@@ -179,9 +179,11 @@ def list_gocbs() -> dict[str, Any]:
     "goose_stnum_gaps, goose_sqnum_gaps, goose_tal_expired, goose_schema_changes). "
     "kernel_drops climbing means the kernel buffer is too small; goose_tal_expired "
     "climbing with no gaps means a publisher is late, not lost. status is error "
-    "when a capture has ended or an MMS server has failed. Per MMS server: state "
-    "(connecting, connected, reconnecting, failed), the enabled report control "
-    "blocks, connects, reports, reads, rows, and the last error.",
+    "when a capture has ended. Per MMS server: state (connecting, connected, "
+    "reconnecting, stopped), the enabled report control blocks, connects, "
+    "reconnects, reports, reads, rows, sequence_gaps and buffer_overflows "
+    "(reports the IED skipped or dropped), issues (warnings counted by kind), "
+    "and the last error.",
     read_only=True,
 )
 def get_status() -> dict[str, Any]:
@@ -201,14 +203,6 @@ def get_status() -> dict[str, Any]:
             "interfaces": rows,
             "servers": servers,
         }
-    if failed := [str(s["name"]) for s in servers if s["state"] == "failed"]:
-        return {
-            "status": "error",
-            "message": f"MMS server {', '.join(failed)} stopped: see its 'last_error'. "
-            "Fix the configuration and restart the extension.",
-            "interfaces": rows,
-            "servers": servers,
-        }
     return {"status": "success", "interfaces": rows, "servers": servers}
 
 
@@ -216,8 +210,9 @@ def get_status() -> dict[str, Any]:
     "Browse Server",
     "Connect to an IEC 61850 server over MMS and list what it offers: logical "
     "devices, data sets with their member count, and report control blocks with "
-    "their data set and whether another client holds them. Copy a block's "
-    "reference into the server's 'Report Control Blocks'. Reads only.",
+    "their data set, whether each is enabled, and whether it is free to take. "
+    "Copy a free block's reference into the server's 'Report Control Blocks'. "
+    "Reads only.",
     timeout=60.0,
     standalone=True,
     read_only=True,
@@ -225,11 +220,11 @@ def get_status() -> dict[str, Any]:
 @action.text("host", title="Host", description="IP address or host name of the IED")
 @action.number("port", title="Port", required=False, default=102, minimum=1, maximum=65535)
 def browse(host: str, port: int = 102) -> dict[str, Any]:
-    from . import mms
+    from . import station
 
     try:
-        devices = mms.browse(host.strip(), int(port))
-    except mms.MmsError as exc:
+        devices = station.browse(host.strip(), int(port))
+    except (OSError, RuntimeError) as exc:  # no association; no MMS client in the package
         return {"status": "error", "message": str(exc)}
     return {"status": "success", "logical_devices": devices}
 

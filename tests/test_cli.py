@@ -3,7 +3,9 @@ and the entry module."""
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
@@ -83,13 +85,13 @@ class TestAppMode:
     def test_an_mms_server_keeps_running_after_the_last_capture_ends(
         self, app_config, monkeypatch, caplog
     ):
-        """And the other way round: the exit comes only once nothing is left."""
+        """The exit comes only once nothing is left; a server keeps retrying."""
 
-        class Station:
-            name, polls, stopped = "ied", 0, False
+        class Stations:
+            stopped = False
 
-            def __init__(self, *_args) -> None:
-                pass
+            def __init__(self, configs: list, _source: object = None) -> None:
+                self.all = [SimpleNamespace(name="ied", status=dict) for _ in configs]
 
             def start(self) -> None:
                 pass
@@ -97,26 +99,34 @@ class TestAppMode:
             def stop(self) -> None:
                 type(self).stopped = True
 
-            @property
-            def fatal(self) -> RuntimeError | None:
-                type(self).polls += 1
-                return RuntimeError("ied: no report control block X.") if self.polls > 2 else None
-
         app_config["interfaces"] = [{"interface": "en0"}]
-        monkeypatch.setattr(app, "_install_shutdown", lambda _stop: None)
-        monkeypatch.setattr(app, "parse_servers", lambda _config: [object()])
-        monkeypatch.setattr(app, "MmsStation", Station)
-        monkeypatch.setattr(app, "Tree", lambda _source: None)
+        app_config["servers"] = [{"host": "ied", "reports": ["L/LLN0$RP$a01"]}]
+        # No signal handler: the stop arrives after the capture's end was seen.
+        monkeypatch.setattr(
+            app, "_install_shutdown", lambda stop: threading.Timer(1.2, stop.set).start()
+        )
+        monkeypatch.setattr(app.station, "client", lambda: None)
+        monkeypatch.setattr(app, "Stations", Stations)
         monkeypatch.setattr(app, "make_trace_source", lambda _prefix: None)
         monkeypatch.setattr(FakeCapture, "is_active", False)
         monkeypatch.setattr(FakeCapture, "error", "helper killed")
+        app.run_app_mode(False, None)
+        assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [
+            "Capture on en0 ended: helper killed"
+        ]
+        assert Stations.stopped
+
+    def test_an_mms_server_without_the_mms_client_fails_with_one_line(
+        self, app_config, monkeypatch, caplog
+    ):
+        def missing(_name: str) -> None:
+            raise ModuleNotFoundError("No module named 'zelos_packet.iec61850'")
+
+        app_config["servers"] = [{"host": "ied", "reports": ["L/LLN0$RP$a01"]}]
+        monkeypatch.setattr(app.station.importlib, "import_module", missing)
         with pytest.raises(SystemExit, match="1"):
             app.run_app_mode(False, None)
-        assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [
-            "Capture on en0 ended: helper killed",
-            "ied: no report control block X. Nothing is left running.",
-        ]
-        assert Station.stopped
+        assert "MMS servers need a zelos-packet with the IEC 61850 MMS client" in caplog.text
 
     def test_nothing_configured_fails_with_one_line(self, app_config, caplog):
         with pytest.raises(SystemExit, match="1"):

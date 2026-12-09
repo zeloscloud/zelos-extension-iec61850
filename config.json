@@ -3,6 +3,7 @@
   "servers": [],
   "advanced": {
     "prefix": "IEC-61850",
+    "skip_buffered_reports": true,
     "log_level": "INFO"
   }
 }

@@ -1,8 +1,7 @@
 """Functional: the CLI as a process against a scripted IED as another, to a .trz.
 
 The IED logs every value it sets; the recorded trace must carry the same
-sequence. Same-stack (both ends are open61850): it proves the path from the
-socket to the trace file, not wire interoperability.
+sequence: the path from the socket to the trace file, through a stop by signal.
 """
 
 from __future__ import annotations
@@ -18,6 +17,8 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 import zelos_sdk
+
+from .conftest import needs_mms
 
 REPO = Path(__file__).resolve().parents[1]
 LD = "IED1LD0"
@@ -41,6 +42,7 @@ def _column(path: Path, field: str, *more: str) -> list[tuple]:
     return list(zip(*(table.column(n).to_pylist() for n in names), strict=True))
 
 
+@needs_mms
 @pytest.mark.skipif(sys.platform == "win32", reason="stops the CLI with SIGINT")
 def test_reported_and_read_values_match_the_ied_log(tmp_path: Path) -> None:
     truth_path, trace = tmp_path / "truth.jsonl", tmp_path / "out.trz"
@@ -107,6 +109,7 @@ def test_reported_and_read_values_match_the_ied_log(tmp_path: Path) -> None:
     assert reads[0] is False and set(reads) == {False, True} and len(reads) >= STEPS
 
 
+@needs_mms
 @pytest.mark.skipif(sys.platform == "win32", reason="stops the CLI with SIGINT")
 def test_a_buffered_block_loses_nothing_across_a_dropped_link(tmp_path: Path) -> None:
     truth_path, trace = tmp_path / "truth.jsonl", tmp_path / "out.trz"
@@ -151,3 +154,11 @@ def test_a_buffered_block_loses_nothing_across_a_dropped_link(tmp_path: Path) ->
     assert [r[0] for r in rows] == [t["value"] for t in truth]
     # Rows replayed seconds later still sit where the change happened.
     assert all(abs(r[2] - t["t_ns"]) < 0.5e9 for r, t in zip(rows, truth, strict=True))
+    # The connection is rows too: named after the host, ended in order by the stop.
+    states = _column(trace, "127_0_0_1/connection.state", "reason")
+    assert [r[:2] for r in states] == [
+        ("connected", None),
+        ("lost", "closed"),
+        ("connected", None),
+        ("stopped", None),
+    ]

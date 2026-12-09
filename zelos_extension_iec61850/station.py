@@ -1,452 +1,422 @@
-"""MMS acquisition into the station tree: one thread per configured server.
+"""MMS acquisition: one `zelos_packet.iec61850.Station` per configured server.
 
-Rows land in the IEC 61850 model, beside the GOOSE control blocks:
+The Station connects, enables the report control blocks, polls the reads,
+reconnects and writes the trace rows itself:
 
-    <LD>/<LN>/<DO>          one row per report or read that carried the data
-                            object: its attributes as fields (`stVal`, `mag_f`,
-                            `q`, `t`), then `src`, `rcb`, `rpt_sqnum`, `reason`
+    <LD>/<LN>/<DO>          one row per report or read that carried the data object
     <LD>/LLN0/RP|BR/<rcb>   one row per report received
+    <name>/connection       one row per change of the connection
 
-A row holds only what its PDU carried: a data-change report leaves the
-attributes it did not include empty, nothing is filled from an earlier value.
-A row sits where the IED says the change happened when its report carries the
-data object's `t`, else where the report arrived (`Tree._changed_at`); `t`
-stays a field either way.
+This module maps the configuration onto it, starts and stops the stations
+within the shutdown bound, and carries their state and warnings to the status
+action and the log. Nothing else in the extension imports the MMS client.
 """
 
 from __future__ import annotations
 
+import importlib
 import logging
+import math
 import threading
 import time
-from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
-import zelos_sdk
-
-from . import mms
+from . import decode, pkg
 from .capture import ConfigError
-from .mms import Member, MmsError, Report, ServerConfig, Session
 
 logger = logging.getLogger(__name__)
 
-#: Inclusion reasons as one bitmask, the values other 61850 stacks use.
-#: Reasons a value is new (data change, quality change, data update), or only repeated.
-_CHANGE, _SNAPSHOT = 1 | 2 | 4, 8 | 16
-#: An IED's `t` this close to where its report sits is taken as it is, ns.
-_AGREES_NS = 1_000_000_000
-#: A live change is not placed further before its arrival than this, ns: the clock
-#: reading is stale then (the IED's clock stepped).
-_LIVE_LAG_NS = 5_000_000_000
-#: A clock reading is the least of the samples this recent, ns, so it follows a clock
-#: that drifts or steps and forgets one odd report; and the most it keeps.
-_READING_AGE_NS = 60_000_000_000
-_READINGS = 256
+DEFAULT_PORT = 102
+#: One stop: settings written back, blocks released, the association concluded.
+#: Stations stop side by side, so this is the bound for all of them.
+STOP_TIMEOUT_S = 3.0
+#: Each join around the stops. The supervisor kills the extension 5 s after
+#: asking it to stop: both joins and the stops stay under 3.5 s.
+_JOIN_S = 0.2
+#: How often state and warnings are carried to the log.
+_POLL_S = 0.5
+#: A warning about the same thing is logged again no sooner than this.
+_REPEAT_S = 60.0
+#: Messages can carry values: past this many, those gone quiet are forgotten.
+_SAID_MAX = 512
+_LEVELS = {"info": logging.INFO, "warning": logging.WARNING}
+#: The Station's states as the status action names them.
+_STATES = {"lost": "reconnecting", "waiting_to_retry": "reconnecting"}
 
-REASON_BITS = {
-    "data_change": 1,
-    "quality_change": 2,
-    "data_update": 4,
-    "integrity": 8,
-    "general_interrogation": 16,
-    "application_trigger": 32,
-}
 
-_D = zelos_sdk.DataType
-_TYPES = {
-    "bool": _D.Boolean,
-    "int": _D.Int64,
-    "uint": _D.UInt64,
-    "float32": _D.Float32,
-    "float64": _D.Float64,
-    "bits": _D.UInt32,  # Quality, Dbpos: the GOOSE decoder's type for them
-    "bytes": _D.Binary,
-    "str": _D.String,
-    "time": _D.Int64,  # ns since the epoch, as the GOOSE `t`
-}
-#: After a data object's attributes: where the row came from.
-_PROVENANCE = (
-    ("src", _D.String),  # report | read
-    ("rcb", _D.String),
-    ("rpt_sqnum", _D.UInt32),
-    ("reason", _D.UInt8),
-)
-_RCB_FIELDS = (
-    ("rptID", _D.String),
-    ("sqNum", _D.UInt32),
-    ("timeOfEntry", _D.Int64),
-    ("entryID", _D.String),
-    ("confRev", _D.UInt32),
-    ("bufOvfl", _D.Boolean),
-    ("datSet", _D.String),
-    ("n_included", _D.UInt32),
-    ("reasons", _D.UInt8),
-)
-#: Read once per connection when the server has them: who the device is.
-_IDENTITY = ("LLN0.NamPlt[DC]", "LPHD1.PhyNam[DC]")
-_STOP_JOIN_S = 5.0
+def client() -> Any:
+    """`zelos_packet.iec61850`, or one legible refusal when the package lacks it."""
+    if not pkg.available():
+        raise RuntimeError(pkg.skip_reason())
+    try:
+        return importlib.import_module("zelos_packet.iec61850")
+    except ImportError:
+        raise RuntimeError(
+            "MMS servers need a zelos-packet with the IEC 61850 MMS client "
+            f"(zelos_packet.iec61850); installed {decode.installed_version()}."
+        ) from None
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    """One IEC 61850 server, as configured."""
+
+    host: str
+    port: int = DEFAULT_PORT
+    name: str = ""  # the connection event's prefix; the Station sanitizes it
+    reports: tuple[str, ...] = ()  # LD/LLN0$RP$name, LD/LLN0$BR$name
+    reads: tuple[tuple[str, float], ...] = ()  # (reference, interval s)
+    write_block_settings: bool = False
+    catch_up: bool = False  # take everything a buffered block holds at start
+
+
+def _device(ref: str) -> str:
+    return ref.partition("/")[0].strip()
+
+
+def _checked(
+    value: Any,
+    kind: type | tuple[type, ...],
+    want: str,
+    what: str,
+    ok: Callable[[Any], Any] = lambda _value: True,
+) -> Any:
+    """`value` when it is a `kind` that `ok` accepts. Raises ConfigError naming `what`."""
+    # True is an int in Python: a number does not take true or false.
+    if (
+        not isinstance(value, kind)
+        or (kind is not bool and isinstance(value, bool))
+        or not ok(value)
+    ):
+        raise ConfigError(f"{what} must be {want}, not {value!r}.")
+    return value
+
+
+def _option(
+    owner: dict,
+    key: str,
+    kind: type | tuple[type, ...],
+    want: str,
+    where: str,
+    default: Any,
+    ok: Callable[[Any], Any] = lambda _value: True,
+) -> Any:
+    """`owner[key]`, checked; `default` when absent or null."""
+    value = owner.get(key)
+    return default if value is None else _checked(value, kind, want, f"{where}'{key}'", ok)
+
+
+def _positive(seconds: float) -> bool:
+    try:
+        return 0 < float(seconds) < math.inf
+    except OverflowError:  # an integer past a float
+        return False
+
+
+def _server(entry: Any, i: int, catch_up: bool) -> ServerConfig:
+    _checked(entry, dict, "an object", f"Server {i}")
+    host = _option(entry, "host", str, "a string", f"Server {i}: ", "").strip()
+    if not host:
+        raise ConfigError(f"Server {i}: an MMS server needs a 'host'.")
+    name = _option(entry, "name", str, "a string", f"Server {i} ({host}): ", "").strip() or host
+    where = f"Server {i} ({name}): "
+    reports = tuple(
+        _checked(ref, str, "a non-empty string", f"{where}'reports' item {n}", str.strip).strip()
+        for n, ref in enumerate(_option(entry, "reports", list, "a list", where, []), 1)
+    )
+    reads = []
+    for n, read in enumerate(_option(entry, "reads", list, "a list", where, []), 1):
+        item = f"{where}'reads' item {n}"
+        _checked(read, dict, "an object", item)
+        ref = _checked(read.get("ref"), str, "a non-empty string", f"{item} 'ref'", str.strip)
+        interval = _option(
+            read, "interval_s", (int, float), "a number above 0", f"{item} ", 1.0, _positive
+        )
+        reads.append((ref.strip(), float(interval)))
+    server = ServerConfig(
+        host=host,
+        port=_option(
+            entry,
+            "port",
+            int,
+            "a whole number from 1 to 65535",
+            where,
+            DEFAULT_PORT,
+            lambda port: 1 <= port <= 65535,
+        ),
+        name=pkg.sanitize_name(name) or name,
+        reports=reports,
+        reads=tuple(reads),
+        write_block_settings=_option(
+            entry, "write_block_settings", bool, "true or false", where, False
+        ),
+        catch_up=catch_up,
+    )
+    if not server.reports and not server.reads:
+        raise ConfigError(
+            f"{where}nothing to acquire. Add a report control block or "
+            "a read; the 'Browse Server' action lists what the server has."
+        )
+    return server
 
 
 def parse_servers(config: dict) -> list[ServerConfig]:
-    """The config's `servers`, validated. Raises ConfigError naming the entry."""
+    """The config's `servers`. Raises ConfigError naming the entry and the key.
+
+    Types are checked, never coerced: a string is not a boolean or a number.
+    References are checked by the Station when it is built.
+    """
+    advanced = _option(config, "advanced", dict, "an object", "", {})
+    skip = _option(advanced, "skip_buffered_reports", bool, "true or false", "Advanced: ", True)
     servers: list[ServerConfig] = []
-    for i, entry in enumerate(config.get("servers") or [], 1):
-        where = f"Server {i}"
-        try:
-            server = ServerConfig(
-                host=str(entry.get("host") or ""),
-                port=int(entry.get("port") or mms.DEFAULT_PORT),
-                label=str(entry.get("name") or "").strip(),
-                reports=[r.strip() for r in entry.get("reports") or [] if r.strip()],
-                reads=[
-                    (r.get("ref", ""), r.get("interval_s", 1.0)) for r in entry.get("reads") or []
-                ],
-                write_block_settings=bool(entry.get("write_block_settings")),
-            )
-        except (MmsError, TypeError, ValueError) as exc:
-            raise ConfigError(f"{where}: {exc}") from exc
-        if not server.reports and not server.reads:
-            raise ConfigError(
-                f"{where} ({server.host}): nothing to acquire. Add a report control block or "
-                "a read; the 'Browse Server' action lists what the server has."
-            )
-        if any(s.label == server.label for s in servers):
-            raise ConfigError(f"{where}: a server named {server.label!r} is already configured.")
+    for i, entry in enumerate(_option(config, "servers", list, "a list", "", []), 1):
+        server = _server(entry, i, catch_up=not skip)
+        devices = {_device(ref) for ref in (*server.reports, *(r for r, _ in server.reads))}
+        for other in servers:
+            if other.name == server.name:
+                raise ConfigError(
+                    f"Server {i}: a server named {server.name!r} is already configured."
+                )
+            taken = {_device(ref) for ref in (*other.reports, *(r for r, _ in other.reads))}
+            if shared := sorted(devices & taken):
+                raise ConfigError(
+                    f"Server {i} ({server.name}): logical device {shared[0]} is named in the "
+                    f"'reports' or 'reads' of both this server and server {other.name}. "
+                    "A logical device name may be configured on one server only."
+                )
         servers.append(server)
     return servers
 
 
-def _sample(readings: dict[str, deque[tuple[int, int]]], rcb: str, now: int, value: int) -> None:
-    readings.setdefault(rcb, deque(maxlen=_READINGS)).append((now, value))
-
-
-def _reading(readings: dict[str, deque[tuple[int, int]]], rcb: str, now: int) -> int | None:
-    """The least recent sample of a block's clock against ours, or None without one."""
-    samples = readings.get(rcb, ())
-    while samples and now - samples[0][0] > _READING_AGE_NS:
-        samples.popleft()
-    return min((value for _, value in samples), default=None)
-
-
-def _split(leaf: str) -> tuple[str, str]:
-    """``LD/LN.DO.DA...`` as its event (``LD/LN/DO``) and field (``DA_...``)."""
-    ld, _, rest = leaf.partition("/")
-    ln, do, *attrs = rest.split(".")
-    return f"{ld}/{ln}/{do}", "_".join(attrs) or "value"
-
-
-class Tree:
-    """The station's events on one trace source, shared by its servers."""
-
-    def __init__(self, source: Any) -> None:
-        self.source = source
-        self._lock = threading.Lock()
-        self._owners: dict[str, str] = {}  # logical device -> server label
-        self._fields: dict[tuple[str, str], tuple[str, str]] = {}  # (leaf, fc) -> (event, field)
-        self._schemas: dict[str, tuple] = {}
-        self._refused: set[tuple[str, str]] = set()  # (rcb, member) already warned about
-        # rcb -> (when, our clock minus the IED's), ns: by TimeOfEntry, and by its data
-        # objects' `t`; and rcb -> event -> the last `t` a row was placed by.
-        self._ahead: dict[str, deque[tuple[int, int]]] = {}
-        self._behind: dict[str, deque[tuple[int, int]]] = {}
-        self._stamped: dict[str, dict[str, int]] = {}
-        self._held: dict[str, list[Report]] = {}  # rcb -> replayed reports awaiting `_ahead`
-
-    def register(self, label: str, members: Iterable[Member], rcbs: Iterable[str]) -> None:
-        """Declare the data object events `members` fill and the `rcbs` events.
-
-        A logical device belongs to the first server that brings it; a second
-        server with the same name is refused, never merged.
-        """
-        events: dict[str, dict[str, Any]] = {}
-        placed: dict[tuple[str, str], tuple[str, str]] = {}
-        with self._lock:
-            for member in members:
-                ld = member.reference.partition("/")[0]
-                if self._owners.setdefault(ld, label) != label:
-                    raise MmsError(
-                        f"Logical device {ld} is served by both {self._owners[ld]} and {label}. "
-                        "Names must be unique in one station; remove one of the servers."
-                    )
-                for leaf, kind in member.leaves:
-                    if (leaf, member.fc) in placed:  # a data set and a read may overlap
-                        continue
-                    event, field = _split(leaf)
-                    fields = events.setdefault(event, {})
-                    if field in fields or field in dict(_PROVENANCE):
-                        field = f"{field}_{member.fc}"  # the same attribute under two FCs
-                    fields[field] = _TYPES[kind]
-                    placed[leaf, member.fc] = (event, field)
-            self._fields.update(placed)
-            for event, fields in events.items():
-                self._declare(event, (*fields.items(), *_PROVENANCE))
-            for rcb in rcbs:
-                self._declare(rcb.replace("$", "/"), _RCB_FIELDS)
-
-    def _declare(self, event: str, fields: tuple) -> None:
-        known = self._schemas.get(event)
-        if known is None:
-            meta = [zelos_sdk.TraceEventFieldMetadata(name, dtype) for name, dtype in fields]
-            self.source.add_event(event, meta)
-            self._schemas[event] = fields
-        elif known != fields:
-            raise MmsError(
-                f"{event} changed shape since the extension started (the IED's model or the "
-                "data sets differ). Restart the extension to pick the new model up."
-            )
-
-    def log(self, time_ns: int, fc: str, values: mms.Values, extra: dict[str, Any]) -> int:
-        """One row per data object among `values`; the rows written."""
-        rows: dict[str, dict[str, Any]] = {}
-        for leaf, value in values:
-            event, field = self._fields[leaf, fc]
-            if value is not None:
-                rows.setdefault(event, {})[field] = value
-        for event, row in rows.items():
-            self.source.log_at(time_ns, event, {**row, **extra})
-        return len(rows)
-
-    def log_report(self, report: Report) -> int:
-        """The report's row and its data objects' rows; the rows written.
-
-        A replayed report goes where the IED recorded it. The IED's clock is read
-        against ours on live reports, the least delayed one best, so an IED without
-        time sync places it right too. One that arrives before that reading waits
-        for it: the general interrogation that ends a replay gives it.
-        """
-        if report.time_ns and not report.replayed:
-            _sample(self._ahead, report.rcb, report.rx_ns, report.rx_ns - report.time_ns)
-        elif report.time_ns and _reading(self._ahead, report.rcb, report.rx_ns) is None:
-            self._held.setdefault(report.rcb, []).append(report)
-            return 0
-        held = self._held.pop(report.rcb, ())
-        return sum(self._write(r) for r in (*held, report))
-
-    def settle(self, rcbs: Iterable[str]) -> int:
-        """A connection to these blocks began or ended: the clock readings start
-        over, as the IED may have restarted, and what still waited for one goes
-        where it arrived. The rows written."""
-        rows = 0
-        for rcb in rcbs:
-            self._ahead.pop(rcb, None)
-            self._behind.pop(rcb, None)
-            self._stamped.pop(rcb, None)
-            rows += sum(self._write(r) for r in self._held.pop(rcb, ()))
-        return rows
-
-    def _changed_at(
-        self, report: Report, event: str, at: int, reason: int, stamp: tuple[int, bool] | None
-    ) -> int:
-        """Where a data object's row goes: a change, at the `t` the IED gave it.
-
-        `t` as it is where the IED vouches for its clock and it agrees with the
-        report's own place within a second. Otherwise `t` read against our clock
-        on live changes of the same block, which keeps their order and spacing.
-        A row without `t`, or one that repeats a value (integrity, general
-        interrogation), stays with its report; so does one whose `t` is no newer
-        than the object's last, from an IED that does not stamp every change.
-        """
-        if stamp is None or not stamp[0] or not reason & _CHANGE or reason & _SNAPSHOT:
-            return at
-        t, clock_ok = stamp
-        last = self._stamped.setdefault(report.rcb, {})
-        if event in last and t <= last[event]:
-            return at
-        last[event] = t
-        if not report.replayed:
-            _sample(self._behind, report.rcb, report.rx_ns, report.rx_ns - t)
-        if clock_ok and abs(at - t) <= _AGREES_NS:
-            return t
-        behind = _reading(self._behind, report.rcb, report.rx_ns)
-        if behind is not None:
-            when = min(t + behind, report.rx_ns)
-            if report.replayed or report.rx_ns - when <= _LIVE_LAG_NS:
-                return when
-        return at
-
-    def _write(self, report: Report) -> int:
-        rows: dict[str, dict[str, Any]] = {}
-        reasons: dict[str, int] = {}
-        stamps: dict[str, tuple[int, bool]] = {}  # event -> its data object's t, and clock_ok
-        for entry in report.entries:
-            if entry.error:
-                # The IED sent an access error in place of the value: say so once.
-                if (key := (report.rcb, entry.reference)) not in self._refused:
-                    self._refused.add(key)
-                    logger.warning(
-                        "%s: the IED reports %s as %s; it gets no rows.",
-                        report.rcb,
-                        entry.reference,
-                        entry.error,
-                    )
-                continue
-            reason = sum(REASON_BITS.get(r, 0) for r in entry.reasons)
-            for leaf, value in entry.values:
-                event, field = self._fields[leaf, entry.fc]
-                if value is not None:
-                    rows.setdefault(event, {})[field] = value
-                    reasons[event] = reasons.get(event, 0) | reason
-                    if field == "t":
-                        stamps[event] = (value, entry.clock_ok)
-        at = report.rx_ns
-        ahead = _reading(self._ahead, report.rcb, report.rx_ns)
-        if report.replayed and report.time_ns and ahead is not None:
-            at = min(report.time_ns + ahead, at)
-        extra: dict[str, Any] = {"src": "report", "rcb": report.rcb}
-        if report.seq_num is not None:
-            extra["rpt_sqnum"] = report.seq_num
-        for event, row in rows.items():
-            when = self._changed_at(report, event, at, reasons[event], stamps.get(event))
-            self.source.log_at(when, event, {**row, **extra, "reason": reasons[event]})
-        block = {
-            "rptID": report.rpt_id,
-            "sqNum": report.seq_num,
-            "timeOfEntry": report.time_ns,
-            "entryID": report.entry_id.hex() if report.entry_id is not None else None,
-            "confRev": report.conf_rev,
-            "bufOvfl": report.buf_ovfl,
-            "datSet": report.data_set,
-            "n_included": len(report.entries),
-            "reasons": sum(
-                REASON_BITS.get(r, 0) for r in {r for e in report.entries for r in e.reasons}
-            ),
-        }
-        self.source.log_at(
-            at,
-            report.rcb.replace("$", "/"),
-            {k: v for k, v in block.items() if v is not None},
-        )
-        return len(rows) + 1
-
-
 class MmsStation:
-    """One server's acquisition thread: reports and polled reads into a `Tree`."""
+    """One server's Station: its lifecycle, its status, and its log lines."""
 
-    def __init__(
-        self,
-        config: ServerConfig,
-        tree: Tree,
-        *,
-        on_fatal: Callable[[], None] | None = None,
-        **loop: Any,
-    ) -> None:
+    def __init__(self, config: ServerConfig, source: Any = None) -> None:
         self.config = config
-        self.tree = tree
-        self.fatal: MmsError | None = None
-        self._on_fatal = on_fatal
-        self._loop = loop  # backoff, timeout, heartbeat overrides
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._state = "stopped"
-        self._blocks: list[str] = []
-        self._counts = {"connects": 0, "reports": 0, "reads": 0, "rows": 0}
-        self._last_error = ""
-        self._last_rx = 0.0
-
-    @property
-    def name(self) -> str:
-        return self.config.label
+        mms = client()
+        self._timeout = mms.StationStopTimeout
+        try:
+            self._station = mms.Station(
+                config.host,
+                config.port,
+                blocks=list(config.reports),
+                reads=list(config.reads),
+                write_block_settings=config.write_block_settings,
+                catch_up=config.catch_up,
+                name=config.name or None,
+                source=source,
+            )
+        except ValueError as exc:
+            raise ConfigError(f"MMS server {config.name or config.host}: {exc}") from exc
+        self.name: str = self._station.name
+        self._connected = False
+        self._reconnects = 0
+        self._stop_asked = False
+        self._ended_said = False
+        self._said: dict[tuple, tuple[float, int]] = {}  # what -> (quiet until, held back)
 
     def start(self) -> None:
-        self._state = "connecting"
-        self._thread = threading.Thread(target=self._run, name=f"mms-{self.name}", daemon=True)
-        self._thread.start()
+        reports, reads = len(self.config.reports), len(self.config.reads)
+        logger.info(
+            "%s: connecting to %s:%d for %d report block%s, %d read%s",
+            self.name,
+            self.config.host,
+            self.config.port,
+            reports,
+            "s"[: reports != 1],
+            reads,
+            "s"[: reads != 1],
+        )
+        self._station.start()
 
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(_STOP_JOIN_S)
-            if self._thread.is_alive():
-                logger.warning("%s: MMS thread still closing after %gs", self.name, _STOP_JOIN_S)
-        if self.fatal is None:
-            self._state = "stopped"
+    def stop(self, timeout: float = STOP_TIMEOUT_S) -> None:
+        """Release the blocks and end the association in order, within `timeout`.
+
+        What the stop itself said is left for `log_warnings`.
+        """
+        self._stop_asked = True
+        try:
+            self._station.stop(timeout)
+        except self._timeout:
+            owed = self._station.status()["owed"]
+            logger.warning(
+                "%s: no orderly stop within %gs (server unreachable or slow); dropped as it was.%s",
+                self.name,
+                timeout,
+                f" Still holding the extension's settings: {', '.join(owed)}." if owed else "",
+            )
 
     def status(self) -> dict[str, Any]:
+        status = self._station.status()
+        arrival = status.pop("last_arrival_unix_ns")
+        state = status.pop("state")
         return {
             "name": self.name,
             "host": self.config.host,
             "port": self.config.port,
-            "state": self._state,
-            "report_blocks": list(self._blocks),
-            **self._counts,
-            "last_rx_age_s": round(time.monotonic() - self._last_rx, 3) if self._last_rx else None,
-            "last_error": self._last_error,
+            "state": _STATES.get(state, state),
+            "report_blocks": status.pop("enabled"),
+            "last_rx_age_s": round((time.time_ns() - arrival) / 1e9, 3) if arrival else None,
+            "last_error": status.pop("last_error") or "",
+            **status,
         }
 
-    # --- the acquisition thread -------------------------------------------------
-
-    def _run(self) -> None:
-        try:
-            mms.run_with_reconnect(
-                self.config,
-                self._on_report,
-                self._stop,
-                on_connect=self._on_connect,
-                on_read=self._on_read,
-                on_lost=self._on_lost,
-                **self._loop,
+    def poll(self) -> None:
+        """Log what happened since the last call: the connection, then the warnings."""
+        status = self._station.status()
+        if status["reconnects"] != self._reconnects:
+            self._reconnects, self._connected = status["reconnects"], False
+            self._say(
+                ("lost", status["last_error_code"]),
+                logging.WARNING,
+                f"not connected: {status['last_error']}. Retrying.",
             )
-        except MmsError as exc:
-            self._fail(exc)
-        except Exception as exc:  # a bug must stop the extension legibly, not a silent thread
-            logger.exception("%s: MMS acquisition failed", self.name)
-            self._fail(MmsError(f"{self.name}: MMS acquisition failed: {exc}"))
-        finally:
-            self._counts["rows"] += self.tree.settle(self._blocks)
+        if status["state"] == "connected" and not self._connected:
+            self._connected = True
+            logger.info("%s: connected", self.name)
+        ended = status["state"] == "stopped" and status["last_error_code"]
+        if ended and not self._stop_asked and not self._ended_said:
+            self._ended_said = True
+            logger.error(
+                "%s: acquisition ended on its own (%s): %s. Restart the extension to "
+                "acquire from this server again.",
+                self.name,
+                status["last_error_code"],
+                status["last_error"],
+            )
+        self.log_warnings()
 
-    def _fail(self, exc: MmsError) -> None:
-        self.fatal, self._state, self._last_error = exc, "failed", str(exc)
-        if self._on_fatal is not None:
-            self._on_fatal()
+    def log_warnings(self) -> None:
+        """Log the Station's warnings since the last call. Never waits on a stop,
+        as its status does."""
+        for warning in self._station.warnings():
+            about = warning["block"] or warning["reference"]
+            self._say(
+                (warning["code"], warning["block"], warning["reference"]),
+                _LEVELS.get(warning["severity"], logging.WARNING),
+                f"{about}: {warning['message']}" if about else warning["message"],
+            )
 
-    def _on_connect(self, session: Session) -> None:
-        blocks = session.blocks
-        polled = [session.member(ref) for ref, _ in self.config.reads]
-        lds = {m.reference.partition("/")[0] for ms in (*blocks.values(), polled) for m in ms}
-        identity = [
-            found
-            for ld in sorted(lds)
-            for ref in _IDENTITY
-            if (found := _identity(session, f"{ld}/{ref}"))
-        ]
-        members = [m for ms in blocks.values() for m in ms] + polled + [m for m, _ in identity]
-        self.tree.register(self.name, members, blocks)
-        self._counts["rows"] += self.tree.settle(blocks)
-        now = time.time_ns()
-        for member, values in identity:
-            self._counts["rows"] += self.tree.log(now, member.fc, values, {"src": "read"})
-        self._blocks = list(blocks)
-        self._counts["connects"] += 1
-        self._state, self._last_error = "connected", ""
-        logger.info(
-            "%s: acquiring %d report block%s, %d read%s",
-            self.name,
-            len(blocks),
-            "s"[: len(blocks) != 1],
-            len(polled),
-            "s"[: len(polled) != 1],
-        )
-
-    def _on_report(self, report: Report) -> None:
-        self._counts["reports"] += 1
-        self._counts["rows"] += self.tree.log_report(report)
-        self._last_rx = time.monotonic()
-
-    def _on_read(self, member: Member, values: mms.Values, rx_ns: int) -> None:
-        self._counts["reads"] += 1
-        self._counts["rows"] += self.tree.log(rx_ns, member.fc, values, {"src": "read"})
-        self._last_rx = time.monotonic()
-
-    def _on_lost(self, error: MmsError) -> None:
-        self._state, self._last_error = "reconnecting", str(error)
+    def _say(self, what: tuple, level: int, message: str) -> None:
+        """Log `message`, unless the same message about `what` was logged within
+        `_REPEAT_S`."""
+        now = time.monotonic()
+        key = (*what, message)
+        quiet_until, held = self._said.get(key, (0.0, 0))
+        if now < quiet_until:
+            self._said[key] = (quiet_until, held + 1)
+            return
+        if len(self._said) >= _SAID_MAX:
+            self._said = {k: v for k, v in self._said.items() if now < v[0]}
+        self._said[key] = (now + _REPEAT_S, 0)
+        again = f" ({held} more like it since last logged)" if held else ""
+        logger.log(level, "%s: %s%s", self.name, message, again)
 
 
-def _identity(session: Session, ref: str) -> tuple[Member, mms.Values] | None:
-    """`ref` read once, or None when the server has no such object."""
-    try:
-        return session.read_values(ref)
-    except MmsError as exc:
-        if exc.retry:
-            raise
-        return None
+class Stations:
+    """Every configured server: started together, logged from one thread,
+    stopped side by side."""
+
+    def __init__(self, configs: list[ServerConfig], source: Any = None) -> None:
+        self.all = [MmsStation(config, source) for config in configs]
+        self._stopping = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._failed: set[tuple[str, type]] = set()  # log failures already said
+
+    def start(self) -> None:
+        for station in self.all:
+            station.start()
+        if self.all:
+            self._thread = threading.Thread(target=self._drain, name="mms-log", daemon=True)
+            self._thread.start()
+
+    def _drain(self) -> None:
+        while not self._stopping.wait(_POLL_S):
+            for station in self.all:
+                self._logged(station, station.poll)
+
+    def _logged(self, station: MmsStation, step: Callable[[], None]) -> None:
+        """Run a log step. What it raises is logged once by type, never raised:
+        the log outlives it."""
+        try:
+            step()
+        except Exception as exc:
+            if (station.name, type(exc)) not in self._failed:
+                self._failed.add((station.name, type(exc)))
+                logger.error(
+                    "%s: its log could not be read (%s: %s); still trying.",
+                    station.name,
+                    type(exc).__name__,
+                    exc,
+                )
+
+    def stop(self, timeout: float = STOP_TIMEOUT_S) -> None:
+        """Stop every station side by side, then log what the stops said.
+
+        Returns within `timeout` and two joins of `_JOIN_S`, whatever a server
+        or a Station does.
+        """
+        self._stopping.set()
+        if self._thread is not None:
+            self._thread.join(_JOIN_S)  # before the stops: a poll waits one out
+        stops = [threading.Thread(target=s.stop, args=(timeout,), daemon=True) for s in self.all]
+        for thread in stops:
+            thread.start()
+        deadline = time.monotonic() + timeout + _JOIN_S
+        for station, thread in zip(self.all, stops, strict=True):
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                logger.warning(
+                    "%s: the stop has not returned after %gs; left as it is.",
+                    station.name,
+                    timeout + _JOIN_S,
+                )
+            self._logged(station, station.log_warnings)
+
+
+def _block_state(block: dict[str, Any]) -> str:
+    """How a block stands, in a few words."""
+    held = ["enabled"] if block["enabled"] else []
+    if block["resv_tms"] == -1:
+        held.append("assigned by configuration")
+    elif block["resv_tms"]:
+        held.append(f"reserved {block['resv_tms']}s")
+    elif block["resv"]:
+        held.append("reserved")
+    return ", ".join(held) or ("free" if block["free"] else "unknown")
+
+
+def browse(host: str, port: int = DEFAULT_PORT) -> dict[str, dict[str, list]]:
+    """What a server offers, by logical device: its data sets with their member
+    count and its report control blocks (data set, whether enabled, whether
+    free to take). One short association, nothing written.
+
+    Raises:
+        ConnectionError: no connection or no association.
+    """
+    found = client().browse(host, port)
+    return {
+        device["name"]: {
+            "data_sets": [
+                {
+                    "ref": data_set["name"],
+                    "members": None if data_set["members"] is None else len(data_set["members"]),
+                }
+                for data_set in device["data_sets"]
+            ],
+            "report_blocks": [
+                {
+                    "ref": block["name"],
+                    "buffered": block["buffered"],
+                    "data_set": block["data_set"] or "",
+                    "enabled": bool(block["enabled"]),
+                    "free": block["free"],
+                    "state": _block_state(block),
+                }
+                for block in device["blocks"]
+            ],
+        }
+        for device in found["devices"]
+    }

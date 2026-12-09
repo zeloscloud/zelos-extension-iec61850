@@ -28,9 +28,6 @@ dependencies = [
     # helper are matched to one release. `decode.py` still probes for the GOOSE
     # decoder and refuses with the version it needs.
     "zelos-packet==0.1.1",
-    # Pure-Python MMS client (Apache-2.0, stdlib only). Exact pin: pre-1.0, minor
-    # versions may change the API, and `mms.py` is the only module importing it.
-    "open61850==0.9.15",
 ]
 
 [project.scripts]
@@ -48,6 +45,8 @@ dev = [
     "pre-commit>=4.6.2",
     "ruff>=0.16.10",
     "jsonschema>=4.0.0",
+    # Test server for the MMS tests (Apache-2.0). Tests only: the package never imports it.
+    "open61850==0.9.15",
 ]
 
 [build-system]
