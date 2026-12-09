@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import importlib
 import logging
+import math
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,11 +31,16 @@ logger = logging.getLogger(__name__)
 DEFAULT_PORT = 102
 #: One stop: settings written back, blocks released, the association concluded.
 #: Stations stop side by side, so this is the bound for all of them.
-STOP_TIMEOUT_S = 5.0
+STOP_TIMEOUT_S = 3.0
+#: Each join around the stops. The supervisor kills the extension 5 s after
+#: asking it to stop: both joins and the stops stay under 3.5 s.
+_JOIN_S = 0.2
 #: How often state and warnings are carried to the log.
 _POLL_S = 0.5
 #: A warning about the same thing is logged again no sooner than this.
 _REPEAT_S = 60.0
+#: Messages can carry values: past this many, those gone quiet are forgotten.
+_SAID_MAX = 512
 _LEVELS = {"info": logging.INFO, "warning": logging.WARNING}
 #: The Station's states as the status action names them.
 _STATES = {"idle": "stopped", "lost": "reconnecting", "waiting_to_retry": "reconnecting"}
@@ -69,48 +76,115 @@ def _device(ref: str) -> str:
     return ref.partition("/")[0].strip()
 
 
-def parse_servers(config: dict) -> list[ServerConfig]:
-    """The config's `servers`. Raises ConfigError naming the entry.
+def _checked(
+    value: Any,
+    kind: type | tuple[type, ...],
+    want: str,
+    what: str,
+    ok: Callable[[Any], Any] = lambda _value: True,
+) -> Any:
+    """`value` when it is a `kind` that `ok` accepts. Raises ConfigError naming `what`."""
+    # True is an int in Python: a number does not take true or false.
+    if (
+        not isinstance(value, kind)
+        or (kind is not bool and isinstance(value, bool))
+        or not ok(value)
+    ):
+        raise ConfigError(f"{what} must be {want}, not {value!r}.")
+    return value
 
+
+def _option(
+    owner: dict,
+    key: str,
+    kind: type | tuple[type, ...],
+    want: str,
+    where: str,
+    default: Any,
+    ok: Callable[[Any], Any] = lambda _value: True,
+) -> Any:
+    """`owner[key]`, checked; `default` when absent or null."""
+    value = owner.get(key)
+    return default if value is None else _checked(value, kind, want, f"{where}'{key}'", ok)
+
+
+def _positive(seconds: float) -> bool:
+    try:
+        return 0 < float(seconds) < math.inf
+    except OverflowError:  # an integer past a float
+        return False
+
+
+def _server(entry: Any, i: int, catch_up: bool) -> ServerConfig:
+    _checked(entry, dict, "an object", f"Server {i}")
+    host = _option(entry, "host", str, "a string", f"Server {i}: ", "").strip()
+    if not host:
+        raise ConfigError(f"Server {i}: an MMS server needs a 'host'.")
+    name = _option(entry, "name", str, "a string", f"Server {i} ({host}): ", "").strip() or host
+    where = f"Server {i} ({name}): "
+    reports = tuple(
+        _checked(ref, str, "a non-empty string", f"{where}'reports' item {n}", str.strip).strip()
+        for n, ref in enumerate(_option(entry, "reports", list, "a list", where, []), 1)
+    )
+    reads = []
+    for n, read in enumerate(_option(entry, "reads", list, "a list", where, []), 1):
+        item = f"{where}'reads' item {n}"
+        _checked(read, dict, "an object", item)
+        ref = _checked(read.get("ref"), str, "a non-empty string", f"{item} 'ref'", str.strip)
+        interval = _option(
+            read, "interval_s", (int, float), "a number above 0", f"{item} ", 1.0, _positive
+        )
+        reads.append((ref.strip(), float(interval)))
+    server = ServerConfig(
+        host=host,
+        port=_option(
+            entry,
+            "port",
+            int,
+            "a whole number from 1 to 65535",
+            where,
+            DEFAULT_PORT,
+            lambda port: 1 <= port <= 65535,
+        ),
+        name=pkg.sanitize_name(name) or name,
+        reports=reports,
+        reads=tuple(reads),
+        write_block_settings=_option(
+            entry, "write_block_settings", bool, "true or false", where, False
+        ),
+        catch_up=catch_up,
+    )
+    if not server.reports and not server.reads:
+        raise ConfigError(
+            f"{where}nothing to acquire. Add a report control block or "
+            "a read; the 'Browse Server' action lists what the server has."
+        )
+    return server
+
+
+def parse_servers(config: dict) -> list[ServerConfig]:
+    """The config's `servers`. Raises ConfigError naming the entry and the key.
+
+    Types are checked, never coerced: a string is not a boolean or a number.
     References are checked by the Station when it is built.
     """
-    catch_up = not (config.get("advanced") or {}).get("skip_buffered_reports", True)
+    advanced = _option(config, "advanced", dict, "an object", "", {})
+    skip = _option(advanced, "skip_buffered_reports", bool, "true or false", "Advanced: ", True)
     servers: list[ServerConfig] = []
-    for i, entry in enumerate(config.get("servers") or [], 1):
-        where = f"Server {i}"
-        host = str(entry.get("host") or "").strip()
-        if not host:
-            raise ConfigError(f"{where}: an MMS server needs a 'host'.")
-        name = str(entry.get("name") or "").strip() or host
-        try:
-            server = ServerConfig(
-                host=host,
-                port=int(entry.get("port") or DEFAULT_PORT),
-                name=pkg.sanitize_name(name) or name,
-                reports=tuple(r.strip() for r in entry.get("reports") or [] if r.strip()),
-                reads=tuple(
-                    (str(r.get("ref") or "").strip(), float(r.get("interval_s", 1.0)))
-                    for r in entry.get("reads") or []
-                ),
-                write_block_settings=bool(entry.get("write_block_settings")),
-                catch_up=catch_up,
-            )
-        except (TypeError, ValueError) as exc:
-            raise ConfigError(f"{where} ({host}): {exc}") from exc
-        if not server.reports and not server.reads:
-            raise ConfigError(
-                f"{where} ({host}): nothing to acquire. Add a report control block or "
-                "a read; the 'Browse Server' action lists what the server has."
-            )
+    for i, entry in enumerate(_option(config, "servers", list, "a list", "", []), 1):
+        server = _server(entry, i, catch_up=not skip)
         devices = {_device(ref) for ref in (*server.reports, *(r for r, _ in server.reads))}
         for other in servers:
             if other.name == server.name:
-                raise ConfigError(f"{where}: a server named {server.name!r} is already configured.")
+                raise ConfigError(
+                    f"Server {i}: a server named {server.name!r} is already configured."
+                )
             taken = {_device(ref) for ref in (*other.reports, *(r for r, _ in other.reads))}
             if shared := sorted(devices & taken):
                 raise ConfigError(
-                    f"{where}: logical device {shared[0]} is also read from {other.name}. "
-                    "Names must be unique in one station; remove one of the servers."
+                    f"Server {i} ({server.name}): logical device {shared[0]} is named in the "
+                    f"'reports' or 'reads' of both this server and server {other.name}. "
+                    "A logical device name may be configured on one server only."
                 )
         servers.append(server)
     return servers
@@ -139,6 +213,8 @@ class MmsStation:
         self.name: str = self._station.name
         self._connected = False
         self._reconnects = 0
+        self._stop_asked = False
+        self._ended_said = False
         self._said: dict[tuple, tuple[float, int]] = {}  # what -> (quiet until, held back)
 
     def start(self) -> None:
@@ -156,7 +232,11 @@ class MmsStation:
         self._station.start()
 
     def stop(self, timeout: float = STOP_TIMEOUT_S) -> None:
-        """Release the blocks and end the association in order, within `timeout`."""
+        """Release the blocks and end the association in order, within `timeout`.
+
+        What the stop itself said is left for `log_warnings`.
+        """
+        self._stop_asked = True
         try:
             self._station.stop(timeout)
         except self._timeout:
@@ -167,7 +247,6 @@ class MmsStation:
                 timeout,
                 f" Still holding the extension's settings: {', '.join(owed)}." if owed else "",
             )
-        self.poll()  # what the stop itself said
 
     def status(self) -> dict[str, Any]:
         status = self._station.status()
@@ -197,6 +276,21 @@ class MmsStation:
         if status["state"] == "connected" and not self._connected:
             self._connected = True
             logger.info("%s: connected", self.name)
+        ended = status["state"] == "stopped" and status["last_error_code"]
+        if ended and not self._stop_asked and not self._ended_said:
+            self._ended_said = True
+            logger.error(
+                "%s: acquisition ended on its own (%s): %s. Restart the extension to "
+                "acquire from this server again.",
+                self.name,
+                status["last_error_code"],
+                status["last_error"],
+            )
+        self.log_warnings()
+
+    def log_warnings(self) -> None:
+        """Log the Station's warnings since the last call. Never waits on a stop,
+        as its status does."""
         for warning in self._station.warnings():
             about = warning["block"] or warning["reference"]
             self._say(
@@ -206,13 +300,17 @@ class MmsStation:
             )
 
     def _say(self, what: tuple, level: int, message: str) -> None:
-        """Log `message`, unless the same thing was said within `_REPEAT_S`."""
+        """Log `message`, unless the same message about `what` was logged within
+        `_REPEAT_S`."""
         now = time.monotonic()
-        quiet_until, held = self._said.get(what, (0.0, 0))
+        key = (*what, message)
+        quiet_until, held = self._said.get(key, (0.0, 0))
         if now < quiet_until:
-            self._said[what] = (quiet_until, held + 1)
+            self._said[key] = (quiet_until, held + 1)
             return
-        self._said[what] = (now + _REPEAT_S, 0)
+        if len(self._said) >= _SAID_MAX:
+            self._said = {k: v for k, v in self._said.items() if now < v[0]}
+        self._said[key] = (now + _REPEAT_S, 0)
         again = f" ({held} more like it since last logged)" if held else ""
         logger.log(level, "%s: %s%s", self.name, message, again)
 
@@ -225,6 +323,7 @@ class Stations:
         self.all = [MmsStation(config, source) for config in configs]
         self._stopping = threading.Event()
         self._thread: threading.Thread | None = None
+        self._failed: set[tuple[str, type]] = set()  # log failures already said
 
     def start(self) -> None:
         for station in self.all:
@@ -236,17 +335,45 @@ class Stations:
     def _drain(self) -> None:
         while not self._stopping.wait(_POLL_S):
             for station in self.all:
-                station.poll()
+                self._logged(station, station.poll)
+
+    def _logged(self, station: MmsStation, step: Callable[[], None]) -> None:
+        """Run a log step. What it raises is logged once by type, never raised:
+        the log outlives it."""
+        try:
+            step()
+        except Exception as exc:
+            if (station.name, type(exc)) not in self._failed:
+                self._failed.add((station.name, type(exc)))
+                logger.error(
+                    "%s: its log could not be read (%s: %s); still trying.",
+                    station.name,
+                    type(exc).__name__,
+                    exc,
+                )
 
     def stop(self, timeout: float = STOP_TIMEOUT_S) -> None:
+        """Stop every station side by side, then log what the stops said.
+
+        Returns within `timeout` and two joins of `_JOIN_S`, whatever a server
+        or a Station does.
+        """
         self._stopping.set()
         if self._thread is not None:
-            self._thread.join()
-        stops = [threading.Thread(target=s.stop, args=(timeout,)) for s in self.all]
+            self._thread.join(_JOIN_S)  # before the stops: a poll waits one out
+        stops = [threading.Thread(target=s.stop, args=(timeout,), daemon=True) for s in self.all]
         for thread in stops:
             thread.start()
-        for thread in stops:
-            thread.join()
+        deadline = time.monotonic() + timeout + _JOIN_S
+        for station, thread in zip(self.all, stops, strict=True):
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                logger.warning(
+                    "%s: the stop has not returned after %gs; left as it is.",
+                    station.name,
+                    timeout + _JOIN_S,
+                )
+            self._logged(station, station.log_warnings)
 
 
 def _block_state(block: dict[str, Any]) -> str:

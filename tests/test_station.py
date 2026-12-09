@@ -4,15 +4,20 @@ in a trace file out. No agent: each run records to a file of its own.
 `data/mms.cid`: logical device IED1LD0. `urcbObj01` reports whole data objects,
 `urcbMeas01` a float and a boolean attribute; `brcbTrg01` is a buffered block
 with its triggers configured.
+
+The last tests need no server: the configuration checks, and the log and the
+stop against a stand-in Station.
 """
 
 from __future__ import annotations
 
 import contextlib
 import logging
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,9 +25,9 @@ import zelos_sdk
 from open61850.data import OctetStringData
 from open61850.server import IedModel, MmsServer
 
-from zelos_extension_iec61850 import actions
+from zelos_extension_iec61850 import actions, station
 from zelos_extension_iec61850.capture import ConfigError
-from zelos_extension_iec61850.station import MmsStation, Stations, parse_servers
+from zelos_extension_iec61850.station import MmsStation, ServerConfig, Stations, parse_servers
 
 from .conftest import needs_mms
 from .test_e2e import _column
@@ -172,7 +177,6 @@ def test_what_the_server_lacks_is_logged_once_and_the_rest_keeps_running(
     reads = [{"ref": f"{LD}/GGIO1.Nope.stVal", "interval_s": 0.1}, {"ref": IND, "interval_s": 0.1}]
     with recording(tmp_path / "lacks.trz", server.port, reports=[nope, OBJ], reads=reads) as ied:
         wait(lambda: "no such block" in caplog.text and ied.status()["reads"] >= 2)
-        ied._say(("enable_failed", nope, None), logging.WARNING, "the same again")
         status = ied.status()
     assert (status["state"], status["report_blocks"]) == ("connected", [OBJ])
     said = [(r.levelname, r.getMessage()) for r in caplog.records if r.levelno > logging.INFO]
@@ -199,7 +203,7 @@ def test_browse_says_which_blocks_are_free_and_a_silent_block_is_logged_once(
     free = {"enabled": False, "free": True, "state": "free"}
     # `urcbMeas01` has no trigger set: enabled as it is, it reports nothing.
     with recording(tmp_path / "silent.trz", server.port, reports=[URCB]) as ied:
-        wait(lambda: "sends no reports" in caplog.text)
+        wait(lambda: "integrity trigger is set" in caplog.text)
         result = actions.browse("127.0.0.1", server.port)
         time.sleep(1.2)  # the log loop comes round again
         assert ied.status()["issues"]["no_triggers"] == 1
@@ -211,7 +215,7 @@ def test_browse_says_which_blocks_are_free_and_a_silent_block_is_logged_once(
     assert blocks[OBJ] == {"ref": OBJ, "buffered": False, "data_set": f"{LD}/LLN0$dsObj", **free}
     held = {"enabled": True, "free": False, "state": "enabled, reserved"}
     assert blocks[URCB] == {"ref": URCB, **measurements, **held}
-    silent = [r for r in caplog.records if "sends no reports" in r.getMessage()]
+    silent = [r for r in caplog.records if "integrity trigger is set" in r.getMessage()]
     assert [(r.levelname, r.getMessage().split(": ")[:2]) for r in silent] == [
         ("INFO", ["ied", URCB])
     ]
@@ -249,10 +253,173 @@ def test_config_maps_onto_the_station() -> None:
         ([{"host": "h", "reports": ["L/LLN0$RP$a"]}] * 2, "already configured"),
         (
             [{"host": "a", "reports": ["L/LLN0$RP$a"]}, {"host": "b", "reads": [{"ref": "L/X.Y"}]}],
-            "logical device L is also read from a",
+            "logical device L is named in the 'reports' or 'reads' of both this server and "
+            "server a",
         ),
     ],
 )
 def test_bad_server_config_is_refused_by_entry(servers: list, message: str) -> None:
     with pytest.raises(ConfigError, match=message):
         parse_servers({"servers": servers})
+
+
+def _ied(**entry: Any) -> dict:
+    return {"servers": [{"host": "h", "name": "ied", "reports": ["L/LLN0$RP$a"], **entry}]}
+
+
+@pytest.mark.parametrize(
+    ("config", "message"),
+    [
+        ({"servers": "h"}, "'servers' must be a list, not 'h'."),
+        ({"servers": ["h"]}, "Server 1 must be an object, not 'h'."),
+        ({"servers": [{"host": 5}]}, "Server 1: 'host' must be a string, not 5."),
+        (
+            _ied(write_block_settings="false"),
+            "'write_block_settings' must be true or false, not 'false'.",
+        ),
+        (_ied(port="102"), "'port' must be a whole number from 1 to 65535, not '102'."),
+        (_ied(port=0), "'port' must be a whole number from 1 to 65535, not 0."),
+        (_ied(port=True), "'port' must be a whole number from 1 to 65535, not True."),
+        (_ied(reports="L/LLN0$RP$a"), "'reports' must be a list, not 'L/LLN0$RP$a'."),
+        (_ied(reports=[5]), "'reports' item 1 must be a non-empty string, not 5."),
+        (_ied(reports=["L/a", " "]), "'reports' item 2 must be a non-empty string, not ' '."),
+        (_ied(reads=["L/X.Y"]), "'reads' item 1 must be an object, not 'L/X.Y'."),
+        (_ied(reads=[{"ref": 5}]), "'reads' item 1 'ref' must be a non-empty string, not 5."),
+        (
+            _ied(reads=[{"ref": "L/X.Y", "interval_s": "1"}]),
+            "'reads' item 1 'interval_s' must be a number above 0, not '1'.",
+        ),
+        (
+            _ied(reads=[{"ref": "L/X.Y", "interval_s": 0}]),
+            "'reads' item 1 'interval_s' must be a number above 0, not 0.",
+        ),
+        (
+            {**_ied(), "advanced": {"skip_buffered_reports": "false"}},
+            "Advanced: 'skip_buffered_reports' must be true or false, not 'false'.",
+        ),
+    ],
+)
+def test_a_mistyped_option_is_one_error_naming_the_server_and_the_key(
+    config: dict, message: str
+) -> None:
+    with pytest.raises(ConfigError) as refused:
+        parse_servers(config)
+    assert str(refused.value) in (message, f"Server 1 (ied): {message}")
+
+
+class StopTimeout(RuntimeError):
+    pass
+
+
+class FakeStation:
+    """Stands in for the MMS client's Station. As there, `status()` waits out a
+    `stop()` in progress and `warnings()` does not."""
+
+    def __init__(self, _host: str, _port: int, *, name: str, **_: Any) -> None:
+        self.name = name
+        self.state = "connected"
+        self.error: tuple[str | None, str | None] = (None, None)  # code, message
+        self.owed: list[str] = []
+        self.notes: list[dict] = []
+        self.on_stop: Callable[[float], None] = lambda _timeout: None
+        self._life = threading.Lock()
+
+    def start(self) -> None:
+        pass
+
+    def stop(self, timeout: float) -> None:
+        with self._life:
+            self.on_stop(timeout)
+
+    def status(self) -> dict:
+        with self._life:
+            if self.state == "broken":
+                raise OSError("no status")
+            return {
+                "state": self.state,
+                "reconnects": 0,
+                "last_error": self.error[1],
+                "last_error_code": self.error[0],
+                "owed": self.owed,
+            }
+
+    def warnings(self) -> list[dict]:
+        notes, self.notes = self.notes, []
+        return notes
+
+    def note(self, code: str, message: str) -> None:
+        about = {"block": "L/LLN0$BR$a", "reference": None}
+        self.notes.append({"severity": "warning", "code": code, **about, "message": message})
+
+
+@pytest.fixture
+def said(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> Callable[[], list]:
+    """The stand-in Station as the MMS client; returns the warnings and errors logged."""
+    client = SimpleNamespace(Station=FakeStation, StationStopTimeout=StopTimeout)
+    monkeypatch.setattr(station, "client", lambda: client)
+    return lambda: [r.getMessage() for r in caplog.records if r.levelno > logging.INFO]
+
+
+def test_different_warnings_are_each_logged_and_a_station_that_ends_itself_is_an_error(
+    said: Callable[[], list], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr(station, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    ied = MmsStation(ServerConfig("h", name="ied"))
+    fake = ied._station
+    # Two members of one block: same code, block and reference.
+    for message in ("member 1 differs", "member 2 differs", "member 1 differs"):
+        fake.note("report_mismatch", message)
+    ied.poll()
+    now[0] = 61.0
+    fake.note("report_mismatch", "member 1 differs")
+    fake.state, fake.error = "stopped", ("closed", "the connection was closed")
+    ied.poll()
+    ied.poll()
+    assert said() == [
+        "ied: L/LLN0$BR$a: member 1 differs",
+        "ied: L/LLN0$BR$a: member 2 differs",
+        "ied: acquisition ended on its own (closed): the connection was closed. Restart the "
+        "extension to acquire from this server again.",
+        "ied: L/LLN0$BR$a: member 1 differs (1 more like it since last logged)",
+    ]
+
+
+def test_the_stop_is_bounded_and_the_log_outlives_a_poll_that_raises(
+    said: Callable[[], list], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(station, "_POLL_S", 0.02)
+    stations = Stations([ServerConfig("h", name=name) for name in ("broken", "slow", "hung")])
+    broken, slow, hung = (s._station for s in stations.all)
+    released = threading.Event()
+
+    def times_out(timeout: float) -> None:
+        time.sleep(timeout)
+        slow.owed = ["L/LLN0$BR$a"]
+        slow.note("setting_refused", "its settings are still the extension's")
+        raise StopTimeout
+
+    def never_returns(_timeout: float) -> None:
+        hung.note("setting_refused", "no answer to the release")
+        released.wait(30)
+
+    broken.state, slow.on_stop, hung.on_stop = "broken", times_out, never_returns
+    stations.start()
+    wait(lambda: len(said()) == 1)
+    slow.note("report_mismatch", "member 1 differs")  # the loop still runs, past `broken`
+    wait(lambda: len(said()) == 2)
+    began = time.monotonic()
+    try:
+        stations.stop()
+        assert time.monotonic() - began < 3.5
+    finally:
+        released.set()
+    assert said() == [
+        "broken: its log could not be read (OSError: no status); still trying.",
+        "slow: L/LLN0$BR$a: member 1 differs",
+        "slow: no orderly stop within 3s (server unreachable or slow); dropped as it was. "
+        "Still holding the extension's settings: L/LLN0$BR$a.",
+        "slow: L/LLN0$BR$a: its settings are still the extension's",
+        "hung: the stop has not returned after 3.2s; left as it is.",
+        "hung: L/LLN0$BR$a: no answer to the release",
+    ]

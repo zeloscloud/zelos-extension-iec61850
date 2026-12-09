@@ -279,7 +279,10 @@ def mms_cmd(
     polled = []
     for item in reads:
         ref, _, interval = item.rpartition("=") if "=" in item else (item, "", "1")
-        polled.append({"ref": ref, "interval_s": interval})
+        try:
+            polled.append({"ref": ref, "interval_s": float(interval)})
+        except ValueError:
+            raise click.ClickException(f"--read {item!r}: SECONDS must be a number.") from None
     try:
         server = {"host": host, "port": port, "reports": list(reports), "reads": polled}
         servers = parse_servers(

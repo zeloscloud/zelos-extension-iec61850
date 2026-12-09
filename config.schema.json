@@ -121,7 +121,7 @@
           "write_block_settings": {
             "type": "boolean",
             "title": "Write Block Settings",
-            "description": "Off: each block is enabled as the IED holds it, the way a station client uses a configured block. On: the extension sets its own trigger options (data change, quality change, general interrogation, and a 2 s integrity period on unbuffered blocks) and report options, and restores the IED's when it stops. Use it for an IED whose blocks have no triggers configured; writing them empties a buffered block.",
+            "description": "Off: each block is enabled as the IED holds it, the way a station client uses a configured block. On: the extension sets its own trigger options (data change, quality change, general interrogation, and a 2 s integrity period on unbuffered blocks) and report options, and restores the IED's when it stops. Use it for an IED whose blocks have no triggers configured. Either way the extension also asks for a first snapshot (general interrogation) where the block allows it. Changing a block's settings makes the IED discard what it had buffered, so with 'Skip Buffered Reports' off there is nothing to fetch on such a block.",
             "default": false
           }
         },
@@ -170,7 +170,7 @@
         "skip_buffered_reports": {
           "type": "boolean",
           "title": "Skip Buffered Reports",
-          "description": "On: at start, each buffered report control block is enabled after the newest entry it holds, so the trace starts at now and the IED keeps its entries. Off: the block is enabled as it is, and what the IED sends from its buffer is recorded where the IED stamped it. Changes made while a connection is down are recorded on reconnect either way.",
+          "description": "On: at start, each buffered report control block is enabled after the newest entry it holds, so the trace starts at now and the IED keeps its entries. Off: the block is enabled as it is, and what the IED sends from its buffer is recorded where the IED stamped it. After a connection is lost within a run, everything the IED buffered since the last report received is recorded when the connection returns; if the connection drops before any report arrived, recording resumes from where the run started.",
           "default": true
         },
         "log_level": {
