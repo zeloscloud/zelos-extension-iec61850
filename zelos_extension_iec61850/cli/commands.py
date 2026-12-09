@@ -21,8 +21,7 @@ from ..capture import (
 from ..constants import DEFAULT_PREFIX, RESERVED_NAMES, name_error
 from ..converter import capture_stem, convert_pcap, resolve_output
 from ..decode import GooseConfig, parse_goose
-from ..mms import DEFAULT_PORT, MmsError, ServerConfig, browse
-from ..station import parse_servers
+from ..station import DEFAULT_PORT, ServerConfig, browse, parse_servers
 from .app import init_sdk, resolve_output_file, run_replay, run_sessions
 
 logger = logging.getLogger(__name__)
@@ -226,12 +225,15 @@ def browse_cmd(host: str, port: int) -> None:
     """List an IEC 61850 server's data sets and report control blocks over MMS."""
     try:
         devices = browse(host, port)
-    except MmsError as exc:
+    except (OSError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
     for ld, device in devices.items():
         click.echo(ld)
         for data_set in device["data_sets"]:
-            click.echo(f"  data set  {data_set['ref']}  ({data_set['members']} members)")
+            members = data_set["members"]
+            click.echo(
+                f"  data set  {data_set['ref']}  ({'?' if members is None else members} members)"
+            )
         for block in device["report_blocks"]:
             click.echo(f"  report    {block['ref']}  {block['data_set'] or '-'}  {block['state']}")
 
@@ -248,6 +250,12 @@ def browse_cmd(host: str, port: int) -> None:
     is_flag=True,
     help="Set the extension's own triggers and integrity period on each block.",
 )
+@click.option(
+    "--skip-buffered-reports/--no-skip-buffered-reports",
+    default=True,
+    show_default=True,
+    help="Start each buffered block at now, or ask it for everything it holds.",
+)
 @_prefix_option
 @_file_option
 def mms_cmd(
@@ -256,6 +264,7 @@ def mms_cmd(
     reports: tuple[str, ...],
     reads: tuple[str, ...],
     write_block_settings: bool,
+    skip_buffered_reports: bool,
     prefix: str,
     file: Path | None,
 ) -> None:
@@ -274,7 +283,10 @@ def mms_cmd(
     try:
         server = {"host": host, "port": port, "reports": list(reports), "reads": polled}
         servers = parse_servers(
-            {"servers": [{**server, "write_block_settings": write_block_settings}]}
+            {
+                "servers": [{**server, "write_block_settings": write_block_settings}],
+                "advanced": {"skip_buffered_reports": skip_buffered_reports},
+            }
         )
     except ConfigError as exc:
         raise click.ClickException(str(exc)) from exc

@@ -1,246 +1,244 @@
-"""MMS rows in the station tree, against open61850's own server in process.
+"""The station layer against a test server in process: configuration in, rows
+in a trace file out. No agent: each run records to a file of its own.
 
-Same-stack: client and server share one codec, so these pin the mapping from
-reports and reads to rows, not wire interoperability.
+`data/mms.cid`: logical device IED1LD0. `urcbObj01` reports whole data objects,
+`urcbMeas01` a float and a boolean attribute; `brcbTrg01` is a buffered block
+with its triggers configured.
 """
 
 from __future__ import annotations
 
-import threading
+import contextlib
+import logging
 import time
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 import zelos_sdk
-from open61850.server import MmsServer
+from open61850.data import OctetStringData
+from open61850.server import IedModel, MmsServer
 
+from zelos_extension_iec61850 import actions
 from zelos_extension_iec61850.capture import ConfigError
-from zelos_extension_iec61850.mms import Member, Report, ReportEntry, ServerConfig
-from zelos_extension_iec61850.station import MmsStation, Tree, parse_servers
+from zelos_extension_iec61850.station import MmsStation, Stations, parse_servers
 
-from .test_mms import IND, LD, URCB, serve
+from .conftest import needs_mms
+from .test_e2e import _column
 
+SCL = Path(__file__).parent / "data" / "mms.cid"
+LD = "IED1LD0"
+WATT = f"{LD}/MMDC1.Watt.mag.f[MX]"
+IND = f"{LD}/GGIO1.Ind1.stVal[ST]"
 OBJ = f"{LD}/LLN0$RP$urcbObj01"
-POS = f"{LD}/XSWI1/Pos"
-PROVENANCE = ["src", "rcb", "rpt_sqnum", "reason"]
-
-
-class Recorder:
-    """A trace source that keeps what it is given."""
-
-    def __init__(self) -> None:
-        self.schemas: dict[str, list[str]] = {}
-        self.rows: list[tuple[str, dict[str, Any]]] = []
-        self.at: list[int] = []
-
-    def add_event(self, name: str, fields: list) -> None:
-        self.schemas[name] = [f.name for f in fields]
-
-    def log_at(self, time_ns: int, name: str, row: dict[str, Any]) -> None:
-        assert set(row) <= set(self.schemas[name]), f"{name}: undeclared field in {row}"
-        self.rows.append((name, row))
-        self.at.append(time_ns)
-
-    def of(self, name: str) -> list[dict[str, Any]]:
-        return [row for event, row in self.rows if event == name]
-
-    def wait(self, name: str, count: int, timeout: float = 3.0) -> list[dict[str, Any]]:
-        deadline = time.monotonic() + timeout
-        while len(self.of(name)) < count and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert len(self.of(name)) >= count, f"{name}: {self.of(name)}"
-        return self.of(name)
+URCB = f"{LD}/LLN0$RP$urcbMeas01"
+BRCB = f"{LD}/LLN0$BR$brcbTrg01"
 
 
 @pytest.fixture
 def server() -> Iterator[MmsServer]:
-    server = serve()
+    server = MmsServer(IedModel.from_scl(SCL), "127.0.0.1", 0)
+    server.start()
     yield server
     server.stop()
 
 
-@pytest.fixture
-def station() -> Iterator[Callable[..., MmsStation]]:
-    started: list[MmsStation] = []
-
-    def start(tree: Tree, port: int, **config: Any) -> MmsStation:
-        fatal = threading.Event()
-        s = MmsStation(
-            ServerConfig(
-                "127.0.0.1", port, integrity_period=0, write_block_settings=True, **config
-            ),
-            tree,
-            on_fatal=fatal.set,
-            timeout=2,
-            backoff=(0.2,),
-        )
-        s.fatal_event = fatal
-        s.start()
-        started.append(s)
-        return s
-
-    yield start
-    for s in started:
-        s.stop()
-
-
-def test_a_report_becomes_one_row_per_data_object_and_one_for_the_block(server, station) -> None:
-    out = Recorder()
-    s = station(Tree(out), server.port, reports=[OBJ], reads=[(f"{IND}[ST]", 0.1)])
-
-    gi = out.wait(POS, 1)[0]
-    assert out.schemas[POS] == ["stVal", "q", "t", *PROVENANCE]
-    assert gi == {
-        "stVal": 0,
-        "q": 0,
-        "t": 0,
-        "src": "report",
-        "rcb": OBJ,
-        "rpt_sqnum": 0,
-        "reason": 16,
+@contextlib.contextmanager
+def recording(trace: Path, port: int, *, skip: bool = True, **entry: Any) -> Iterator[MmsStation]:
+    """One configured server acquired into `trace`, stopped in order at the end."""
+    config = {
+        "servers": [{"host": "127.0.0.1", "port": port, "name": "ied", **entry}],
+        "advanced": {"skip_buffered_reports": skip},
     }
+    namespace = zelos_sdk.TraceNamespace(trace.stem)
+    with zelos_sdk.TraceWriter(str(trace), namespace=namespace):
+        source = zelos_sdk.TraceSource("IEC-61850", namespace=namespace)
+        stations = Stations(parse_servers(config), source)
+        stations.start()
+        try:
+            yield stations.all[0]
+        finally:
+            stations.stop()
+            namespace.drain()
 
-    server.model.set(f"{LD}/XSWI1.Pos.stVal[ST]", 2)
-    change = out.wait(POS, 2)[1]
-    assert (change["stVal"], change["reason"], change["rpt_sqnum"]) == (2, 1, 1)
-    assert len(out.of(f"{LD}/MMDC1/Watt")) == 1  # not in the second report: no row
 
-    block = out.wait(f"{LD}/LLN0/RP/urcbObj01", 2)
-    assert [(b["sqNum"], b["n_included"], b["reasons"]) for b in block] == [(0, 2, 16), (1, 1, 1)]
-    assert block[0]["datSet"] == f"{LD}/LLN0$dsObj"
+def wait(done: Callable[[], bool], timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not done() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert done()
 
-    assert out.wait(f"{LD}/GGIO1/Ind1", 2)[0] == {"stVal": False, "src": "read"}
-    assert out.of(f"{LD}/LLN0/NamPlt") == [{"vendor": "", "swRev": "", "src": "read"}]
-    status = s.status()
+
+def fields(trace: Path, event: str) -> set[str]:
+    with zelos_sdk.TraceReader(str(trace)) as reader:
+        found = {e.name: {f.name for f in e.fields} for s in reader.list_fields() for e in s.events}
+    return found[event]
+
+
+@needs_mms
+def test_reports_and_a_polled_read_become_rows(server: MmsServer, tmp_path: Path) -> None:
+    trace = tmp_path / "rows.trz"
+    reads = [{"ref": IND, "interval_s": 0.1}]
+    with recording(
+        trace, server.port, reports=[OBJ], reads=reads, write_block_settings=True
+    ) as ied:
+        wait(lambda: ied.status()["reports"] >= 1)
+        server.model.set(f"{LD}/XSWI1.Pos.stVal[ST]", 2)
+        wait(lambda: ied.status()["reports"] >= 2 and ied.status()["reads"] >= 2)
+        status = ied.status()
     assert (status["state"], status["report_blocks"], status["connects"]) == ("connected", [OBJ], 1)
 
-
-def test_a_row_holds_only_what_the_report_carried(server, station) -> None:
-    out = Recorder()
-    station(Tree(out), server.port, reports=[URCB])
-    out.wait(f"{LD}/MMDC1/Watt", 1)
-    assert out.schemas[f"{LD}/MMDC1/Watt"] == [
-        "mag_f",
-        *PROVENANCE,
-    ]  # the data set's attribute only
-
-    server.model.set(f"{IND}[ST]", True)
-    assert out.wait(f"{LD}/GGIO1/Ind1", 2)[1]["stVal"] is True
-    assert len(out.of(f"{LD}/MMDC1/Watt")) == 1
-
-
-def test_a_replayed_report_sits_where_it_happened_by_the_ieds_own_clock() -> None:
-    tree = Tree(out := Recorder())
-    tree.register("ied", [], [URCB])
-
-    def report(rx_s: int, ied_s: int, replayed: bool = False) -> Report:
-        return Report(
-            URCB, "r", rx_s * 10**9, 0, ied_s * 10**9, None, None, None, None, (), replayed
-        )
-
-    # An IED with no time sync, 1000 s behind. Its backlog waits for the first live report.
-    assert tree.log_report(report(5000, 3990, replayed=True)) == 0 and not out.at
-    tree.log_report(report(5000, 4000))
-    tree.log_report(report(5030, 4010, replayed=True))
-    assert out.at == [4990 * 10**9, 5000 * 10**9, 5010 * 10**9]
-    # A new connection: the reading starts over, and what still waited goes where it arrived.
-    tree.settle([URCB])
-    assert tree.log_report(report(6000, 4990, replayed=True)) == 0
-    assert tree.settle([URCB]) == 1 and out.at[-1] == 6000 * 10**9
+    # One event per data object, its attributes as fields; the general
+    # interrogation, then the change. Integrity reports (reason 8) may fall between.
+    provenance = {"src", "rcb", "rpt_sqnum", "reason"}
+    assert fields(trace, f"{LD}/XSWI1/Pos") == {"stVal", "q", "t", "t_quality", *provenance}
+    pos = _column(trace, f"{LD}/XSWI1/Pos.stVal", "reason", "rcb", "src")
+    assert [r[:4] for r in pos if r[1] != 8] == [(0, 16, OBJ, "report"), (2, 1, OBJ, "report")]
+    # One row per report at the block, with what it carried.
+    block = _column(trace, f"{LD}/LLN0/RP/urcbObj01.sqNum", "n_included", "reasons", "datSet")
+    assert [r[:4] for r in block][:1] == [(0, 2, 16, f"{LD}/LLN0$dsObj")]
+    assert (1, 1) in [r[1:3] for r in block]
+    # The polled read, beside the reports.
+    polled = _column(trace, f"{LD}/GGIO1/Ind1.stVal", "src")
+    assert len(polled) >= 2 and {r[:2] for r in polled} == {(False, "read")}
+    assert [r[0] for r in _column(trace, "ied/connection.state")] == ["connected", "stopped"]
 
 
-def test_a_change_sits_at_the_time_stamp_the_ied_gave_it() -> None:
-    pos = f"{LD}/XSWI9.Pos"
-    member = Member(
-        pos, "ST", ((f"{pos}.stVal", "bits"), (f"{pos}.q", "bits"), (f"{pos}.t", "time"))
-    )
+@needs_mms
+def test_a_block_with_written_settings_gets_its_own_back_at_stop(
+    server: MmsServer, tmp_path: Path
+) -> None:
+    from zelos_packet import iec61850
 
-    def placed(
-        tree: Tree, rx_ms: int, t_ms: int, reason: str = "data_change", ok: bool = True
-    ) -> int:
-        """Where the data object's row lands, ms, for a report arriving at rx_ms."""
-        values = ((f"{pos}.stVal", 2), (f"{pos}.q", 0), (f"{pos}.t", t_ms * 10**6))
-        entry = ReportEntry(pos, "ST", None, (reason,), None, values, ok)
-        tree.log_report(Report(URCB, "r", rx_ms * 10**6, 0, None, None, None, None, None, (entry,)))
-        return tree.source.at[-2] // 10**6  # its row, then the block's
+    def held() -> list:
+        attributes = ("TrgOps", "OptFlds", "IntgPd")
+        return [iec61850.read("127.0.0.1", server.port, f"{URCB}${a}")[0] for a in attributes]
 
-    def tree() -> Tree:
-        made = Tree(Recorder())
-        made.register("ied", [member], [URCB])
-        return made
-
-    # A clock the IED vouches for, in step with ours: `t` as it is. A repeat stays with its report.
-    synced = tree()
-    assert placed(synced, 100_000, 99_960) == 99_960
-    assert placed(synced, 102_000, 99_960, "integrity") == 102_000
-    # An hour behind and said so: two changes 200 ms apart stay 200 ms apart, however they arrive.
-    behind = tree()
-    assert placed(behind, 200_000, 200_000 - 3_600_005, ok=False) == 200_000
-    assert placed(behind, 200_500, 200_200 - 3_600_005, ok=False) == 200_200
-    # The same `t` again, from an IED that does not stamp every change: with its report.
-    assert placed(behind, 200_600, 200_200 - 3_600_005, ok=False) == 200_600
-    # Two minutes on its clock has drifted 2 s: the old reading is gone, so with its report.
-    assert placed(behind, 320_000, 318_000 - 3_600_005, ok=False) == 320_000
-    # Its clock then steps back an hour: nothing to place by, so with its report.
-    assert placed(behind, 321_000, 321_000 - 7_200_000, ok=False) == 321_000
-    # Vouched for, yet two hours off (a time zone): not believed as it is.
-    assert placed(tree(), 300_000, 300_000 - 7_200_000) == 300_000
+    before = held()
+    with recording(
+        tmp_path / "settings.trz", server.port, reports=[URCB], write_block_settings=True
+    ) as ied:
+        wait(lambda: ied.status()["reports"] >= 1)
+        assert all(a != b for a, b in zip(held(), before, strict=True))
+    assert held() == before
+    assert ied.status()["owed"] == []
 
 
-def test_a_change_reported_with_its_time_stamp_lands_on_it(server, station) -> None:
-    """Through the real decode: the IED stamps the object 40 ms before the report leaves."""
-    out = Recorder()
-    station(Tree(out), server.port, reports=[OBJ])
-    out.wait(POS, 1)
+@needs_mms
+def test_a_buffered_block_starts_at_now_unless_asked_for_what_it_holds(
+    server: MmsServer, tmp_path: Path
+) -> None:
+    """This test server alone starts a block after its newest entry either way.
+    The hook makes it a device that sends a client everything it holds unless
+    the client names the entry to start after."""
+    domain, item = BRCB.split("/")
+    named: list[bool] = []
 
-    stamp = datetime.now(UTC) - timedelta(milliseconds=40)
-    with server.model.batch():
-        server.model.set(f"{LD}/XSWI1.Pos.t[ST]", stamp)
-        server.model.set(f"{LD}/XSWI1.Pos.stVal[ST]", 2)
-    change = out.wait(POS, 2)[1]
-    at = out.at[[i for i, (name, _) in enumerate(out.rows) if name == POS][1]]
-    assert change["stVal"] == 2 and at == change["t"]
-    assert abs(at - int(stamp.timestamp() * 1e9)) < 1_000_000
+    def hook(_connection: object, name: Any, value: Any) -> None:
+        if name.item == f"{item}$EntryID":
+            named.append(True)
+        elif name.item == f"{item}$RptEna" and value.value:
+            if not named:
+                server.reports.controls[domain, item].set_attr("EntryID", OctetStringData(bytes(8)))
+            named.clear()
+
+    server.write_hooks.insert(0, hook)
+
+    def run(name: str, *, skip: bool) -> list[tuple]:
+        trace = tmp_path / f"{name}.trz"
+        with recording(trace, server.port, skip=skip, reports=[BRCB]) as ied:
+            wait(lambda: ied.status()["reports"] >= 1)
+            time.sleep(0.2)
+        return [r[:2] for r in _column(trace, f"{LD}/MMDC1/Watt.mag_f", "reason")]
+
+    assert run("first", skip=True) == [(0.0, 16)]  # the block buffers from here on
+    server.model.set(WATT, 1.5)
+    server.model.set(WATT, 2.5)
+    # The default: the trace starts at now, with the current value.
+    assert run("fresh", skip=True) == [(2.5, 16)]
+    server.model.set(WATT, 3.5)
+    # Asked for: everything the block holds, then the current value.
+    rows = run("all", skip=False)
+    assert [r for r in rows if r[1] == 1] == [(1.5, 1), (2.5, 1), (3.5, 1)]
+    assert rows[-1] == (3.5, 16)
 
 
-def test_a_block_the_server_lacks_stops_the_station_with_the_reason(server, station) -> None:
-    s = station(Tree(Recorder()), server.port, reports=[f"{LD}/LLN0$RP$nope01"])
-    assert s.fatal_event.wait(3)
-    assert "no report control block" in str(s.fatal)
-    assert s.status()["state"] == "failed"
+@needs_mms
+def test_what_the_server_lacks_is_logged_once_and_the_rest_keeps_running(
+    server: MmsServer, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    nope = f"{LD}/LLN0$RP$nope01"
+    reads = [{"ref": f"{LD}/GGIO1.Nope.stVal", "interval_s": 0.1}, {"ref": IND, "interval_s": 0.1}]
+    with recording(tmp_path / "lacks.trz", server.port, reports=[nope, OBJ], reads=reads) as ied:
+        wait(lambda: "no such block" in caplog.text and ied.status()["reads"] >= 2)
+        ied._say(("enable_failed", nope, None), logging.WARNING, "the same again")
+        status = ied.status()
+    assert (status["state"], status["report_blocks"]) == ("connected", [OBJ])
+    said = [(r.levelname, r.getMessage()) for r in caplog.records if r.levelno > logging.INFO]
+    assert said == [
+        (
+            "WARNING",
+            f"ied: {nope}: The block was not enabled: the server has no such block. "
+            "It is tried again at the next connection.",
+        ),
+        (
+            "WARNING",
+            f"ied: {LD}/GGIO1.Nope.stVal: The server has the reference under no functional "
+            "constraint; it is not read.",
+        ),
+    ]
 
 
-def test_two_servers_with_the_same_logical_device_are_refused(server, station) -> None:
-    other = serve()
-    try:
-        tree = Tree(out := Recorder())
-        station(tree, server.port, label="a", reports=[OBJ])
-        out.wait(POS, 1)
-        second = station(tree, other.port, label="b", reports=[OBJ])
-        assert second.fatal_event.wait(3)
-        assert "served by both a and b" in str(second.fatal)
-    finally:
-        other.stop()
+@needs_mms
+def test_browse_says_which_blocks_are_free_and_a_silent_block_is_logged_once(
+    server: MmsServer, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    measurements = {"buffered": False, "data_set": f"{LD}/LLN0$dsMeas"}
+    free = {"enabled": False, "free": True, "state": "free"}
+    # `urcbMeas01` has no trigger set: enabled as it is, it reports nothing.
+    with recording(tmp_path / "silent.trz", server.port, reports=[URCB]) as ied:
+        wait(lambda: "sends no reports" in caplog.text)
+        result = actions.browse("127.0.0.1", server.port)
+        time.sleep(1.2)  # the log loop comes round again
+        assert ied.status()["issues"]["no_triggers"] == 1
+    assert result["status"] == "success"
+    device = result["logical_devices"][LD]
+    assert {"ref": f"{LD}/LLN0$dsObj", "members": 2} in device["data_sets"]
+    blocks = {block["ref"]: block for block in device["report_blocks"]}
+    assert blocks[BRCB] == {"ref": BRCB, **measurements, "buffered": True, **free}
+    assert blocks[OBJ] == {"ref": OBJ, "buffered": False, "data_set": f"{LD}/LLN0$dsObj", **free}
+    held = {"enabled": True, "free": False, "state": "enabled, reserved"}
+    assert blocks[URCB] == {"ref": URCB, **measurements, **held}
+    silent = [r for r in caplog.records if "sends no reports" in r.getMessage()]
+    assert [(r.levelname, r.getMessage().split(": ")[:2]) for r in silent] == [
+        ("INFO", ["ied", URCB])
+    ]
+    # Released at the stop: free again.
+    after = actions.browse("127.0.0.1", server.port)["logical_devices"][LD]["report_blocks"]
+    assert {**blocks[URCB], **free} in after
+
+    server.stop()
+    refused = actions.browse("127.0.0.1", server.port)
+    assert refused["status"] == "error" and "no TCP connection" in refused["message"]
 
 
-def test_rows_reach_a_trace_file_through_the_sdk(server, station, tmp_path) -> None:
-    """The declared types take the values: nothing is refused on the way to disk."""
-    namespace = zelos_sdk.TraceNamespace("station-test")
-    path = tmp_path / "station.trz"
-    with zelos_sdk.TraceWriter(str(path), namespace=namespace):
-        source = zelos_sdk.TraceSource("IEC-61850", namespace=namespace)
-        s = station(Tree(source), server.port, reports=[OBJ], reads=[(f"{IND}[ST]", 0.1)])
-        deadline = time.monotonic() + 3
-        while s.status()["rows"] < 6 and time.monotonic() < deadline:
-            time.sleep(0.02)
-        s.stop()
-        source.flush()
-        namespace.drain()
-    with zelos_sdk.TraceReader(str(path)) as reader:
-        events = {e.name for src in reader.list_fields() for e in src.events}
-    assert {POS, f"{LD}/MMDC1/Watt", f"{LD}/LLN0/RP/urcbObj01", f"{LD}/GGIO1/Ind1"} <= events
+@needs_mms
+def test_a_bad_reference_refuses_the_start_by_server() -> None:
+    servers = parse_servers({"servers": [{"host": "h", "reports": ["LD0/MMXU1.TotW.mag.f"]}]})
+    with pytest.raises(ConfigError, match=r"MMS server h: block .* not LD/LN\$BR\$name"):
+        Stations(servers)
+
+
+def test_config_maps_onto_the_station() -> None:
+    entry = {"host": "10.0.0.5", "reports": [" L/LLN0$RP$a "], "reads": [{"ref": "L/MMXU1.TotW"}]}
+    [server] = parse_servers({"servers": [entry]})
+    assert (server.host, server.port, server.name) == ("10.0.0.5", 102, "10_0_0_5")
+    assert (server.reports, server.reads) == (("L/LLN0$RP$a",), (("L/MMXU1.TotW", 1.0),))
+    assert (server.write_block_settings, server.catch_up) == (False, False)
+    [server] = parse_servers({"servers": [entry], "advanced": {"skip_buffered_reports": False}})
+    assert server.catch_up
 
 
 @pytest.mark.parametrize(
@@ -248,8 +246,11 @@ def test_rows_reach_a_trace_file_through_the_sdk(server, station, tmp_path) -> N
     [
         ([{"host": ""}], "needs a 'host'"),
         ([{"host": "10.0.0.1"}], "nothing to acquire"),
-        ([{"host": "10.0.0.1", "reports": ["LD0/MMXU1.TotW.mag.f"]}], "not a report control block"),
         ([{"host": "h", "reports": ["L/LLN0$RP$a"]}] * 2, "already configured"),
+        (
+            [{"host": "a", "reports": ["L/LLN0$RP$a"]}, {"host": "b", "reads": [{"ref": "L/X.Y"}]}],
+            "logical device L is also read from a",
+        ),
     ],
 )
 def test_bad_server_config_is_refused_by_entry(servers: list, message: str) -> None:
