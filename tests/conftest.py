@@ -2,11 +2,13 @@
 extension expects, so the wiring is exercised without a release that has them.
 
 Decode correctness is not tested here; it lives with the decoder in zelos-packet.
-Tests that need the real wheel (keyword binding) use ``needs_real_packet``.
+Tests that need the real wheel (keyword binding) use ``needs_real_packet``; the
+MMS tests need its IEC 61850 client and use ``needs_mms``.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import shutil
 import struct
 from pathlib import Path
@@ -216,4 +218,9 @@ def demo_pcap(tmp_path: Path) -> Path:
 
 needs_real_packet = pytest.mark.skipif(
     not pkg.available(), reason=pkg.skip_reason() or "zelos-packet unavailable"
+)
+
+needs_mms = pytest.mark.skipif(
+    not pkg.available() or importlib.util.find_spec("zelos_packet.iec61850") is None,
+    reason="needs a zelos-packet with the IEC 61850 MMS client (zelos_packet.iec61850)",
 )

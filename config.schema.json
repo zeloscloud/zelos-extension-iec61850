@@ -52,7 +52,7 @@
     "servers": {
       "type": "array",
       "title": "MMS Servers",
-      "description": "IEDs to read over MMS (TCP). Read-only: values arrive through the report control blocks named here and through polled reads; the only writes are to those blocks: reservation and enable, and with 'Write Block Settings' their trigger options, report options and integrity period. The 'Browse Server' action lists a server's blocks and data sets.",
+      "description": "IEDs to read over MMS (TCP). Read-only: values arrive through the report control blocks named here and through polled reads; the only writes are to those blocks: reservation, enable and the entry to start after, and with 'Write Block Settings' their trigger options, report options and integrity period. The 'Browse Server' action lists a server's blocks and data sets.",
       "items": {
         "title": "Server",
         "type": "object",
@@ -75,13 +75,13 @@
           "name": {
             "type": "string",
             "title": "Name",
-            "description": "Names this server in logs and status. Defaults to the host.",
+            "description": "Names this server in logs and status, and its connection rows at '<prefix>/<name>/connection'. Defaults to the host.",
             "ui:placeholder": "defaults to the host"
           },
           "reports": {
             "type": "array",
             "title": "Report Control Blocks",
-            "description": "Blocks to reserve and enable, as the IED names them: 'LD/LLN0$RP$name01' (unbuffered) or 'LD/LLN0$BR$name01' (buffered). Each report gives one row per data object it carries at '<prefix>/<LD>/<LN>/<DO>' and one row at '<prefix>/<LD>/LLN0/RP|BR/<name>'. A block another client holds is retried until it frees.",
+            "description": "Blocks to reserve and enable, as the IED names them: 'LD/LLN0$RP$name01' (unbuffered) or 'LD/LLN0$BR$name01' (buffered). Each report gives one row per data object it carries at '<prefix>/<LD>/<LN>/<DO>' and one row at '<prefix>/<LD>/LLN0/RP|BR/<name>'. A block another client holds is named in the log and tried again on the next connection.",
             "items": {
               "type": "string",
               "title": "Block",
@@ -92,7 +92,7 @@
           "reads": {
             "type": "array",
             "title": "Polled Reads",
-            "description": "Data objects or attributes to read on an interval, for data no report covers.",
+            "description": "Data objects or attributes to read on an interval, for data no report covers. Each answer is one row; a read the IED does not answer is named in the log while the others carry on.",
             "items": {
               "type": "object",
               "title": "Read",
@@ -121,7 +121,7 @@
           "write_block_settings": {
             "type": "boolean",
             "title": "Write Block Settings",
-            "description": "Off: each block is enabled as the IED holds it, the way a station client uses a configured block, and a buffered block keeps what it recorded before the extension connected. On: the extension sets its own trigger options (data change, quality change, a 2 s integrity period, general interrogation) and report options, and restores the IED's when it stops. Use it for an IED whose blocks have no triggers configured; writing them empties a buffered block.",
+            "description": "Off: each block is enabled as the IED holds it, the way a station client uses a configured block. On: the extension sets its own trigger options (data change, quality change, general interrogation, and a 2 s integrity period on unbuffered blocks) and report options, and restores the IED's when it stops. Use it for an IED whose blocks have no triggers configured. Either way the extension also asks for a first snapshot (general interrogation) where the block allows it. Changing a block's settings makes the IED discard what it had buffered, so with 'Skip Buffered Reports' off there is nothing to fetch on such a block.",
             "default": false
           }
         },
@@ -166,6 +166,12 @@
           "ui:options": {
             "accept": ".scd,.cid,.icd,.iid,.sed,.xml"
           }
+        },
+        "skip_buffered_reports": {
+          "type": "boolean",
+          "title": "Skip Buffered Reports",
+          "description": "On: at start, each buffered report control block is enabled after the newest entry it holds, so the trace starts at now and the IED keeps its entries. Off: the block is enabled as it is, and what the IED sends from its buffer is recorded where the IED stamped it. After a connection is lost within a run, everything the IED buffered since the last report received is recorded when the connection returns; if the connection drops before any report arrived, recording resumes from where the run started.",
+          "default": true
         },
         "log_level": {
           "type": "string",

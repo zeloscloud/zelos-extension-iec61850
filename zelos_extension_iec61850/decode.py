@@ -30,6 +30,9 @@ COUNTERS = (
     "goose_stnum_gaps",
     "goose_sqnum_gaps",
     "goose_tal_expired",
+    "goose_lost",
+    "goose_confrev_mismatches",
+    "goose_duplicates",
     "goose_schema_changes",
 )
 

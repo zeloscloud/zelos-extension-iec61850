@@ -42,6 +42,14 @@ keyword arguments (`zelos_extension_iec61850/decode.py`) and refuses, naming the
 version it needs, on a release without the decoder. Tests stub that seam;
 decode correctness is tested with the decoder, not here.
 
+## The MMS client
+
+MMS acquisition is `zelos-packet`'s too (`zelos_packet.iec61850`): it connects, enables the
+report control blocks, polls the reads and writes the rows.
+`zelos_extension_iec61850/station.py` maps the configuration onto it and carries its state
+and warnings to `get_status` and the log. The MMS tests run it against a test server from
+the dev dependencies and skip on a `zelos-packet` without the client.
+
 ## Configuration
 
 `config.schema.json` drives the configuration UI in the Zelos desktop app;
