@@ -176,9 +176,11 @@ def list_gocbs() -> dict[str, Any]:
     "Get Status",
     "Per-interface read-loop counters (packets_read, kernel_drops, decode_stall_ms) "
     "and GOOSE decoder counters (goose_frames, goose_malformed, goose_gocbs, "
-    "goose_stnum_gaps, goose_sqnum_gaps, goose_tal_expired, goose_schema_changes). "
+    "goose_stnum_gaps, goose_sqnum_gaps, goose_tal_expired, goose_lost, "
+    "goose_confrev_mismatches, goose_duplicates, goose_schema_changes). "
     "kernel_drops climbing means the kernel buffer is too small; goose_tal_expired "
-    "climbing with no gaps means a publisher is late, not lost. status is error "
+    "climbing with no gaps means a publisher is late, and goose_lost counts the "
+    "publishers that went silent. status is error "
     "when a capture has ended. Per MMS server: state (connecting, connected, "
     "reconnecting, stopped), the enabled report control blocks, connects, "
     "reconnects, reports, reads, rows, sequence_gaps and buffer_overflows "

@@ -6,7 +6,7 @@ IEC 61850 GOOSE and MMS, in your Zelos workspace.
 - 🧩 **One event per control block**: `IEC-61850/<LD>/LLN0/GO/<gcb>`, the gocbRef as a path, with the header (`stNum`, `sqNum`, `t`, `timeAllowedtoLive`, `simulation`, `confRev`, ...) and every dataset member as a typed field
 - 📄 **Named by SCL**: add the station's `.scd`/`.cid` and members read `lnName_doName_daName`; without it they are `d00`, `d01`, ...
 - 🔌 **Read an IED over MMS**: reports (buffered and unbuffered) and polled reads land as one event per data object, `IEC-61850/<LD>/<LN>/<DO>`, in the same tree
-- 🩺 **Health per control block**: per-frame `stnum_gap`, `sqnum_gap`, `tal_expired` flags, so a lost or late publisher shows up as a signal
+- 🩺 **Health per control block**: per-frame `stnum_gap`, `sqnum_gap`, `tal_expired`, `confrev_mismatch` and `duplicate` flags, and a `lost` row when a publisher goes silent, so a lost or late publisher shows up as a signal
 - 📁 **Open a pcap**: decode `.pcap`/`.pcapng`, plain or gzip/zstd compressed, with no privileges and no NIC
 - 🎛️ **Demo**: a bundled one-minute capture, for trying it without a substation
 - ⏱️ **One timeline**: trips line up with your Sampled Values, Modbus and sensor data
@@ -72,7 +72,7 @@ keeps everything else on the station bus (Sampled Values, IP) out of the trace.
 
 | Event | One row per | Fields |
 | --- | --- | --- |
-| `<prefix>/<LD>/LLN0/GO/<gcb>` | GOOSE message of that control block (`FULLLD0/LLN0$GO$dcdc` → `IEC-61850/FULLLD0/LLN0/GO/dcdc`) | the IEC 61850-8-1 header, named as on the wire: `appid`, `length`, `reserved1`, `reserved2`, `s_bit`, `gocbRef`, `timeAllowedtoLive`, `datSet`, `goID`, `t`, `t_quality`, `stNum`, `sqNum`, `simulation`, `confRev`, `ndsCom`, `numDatSetEntries`; then `src_mac`, `vlan_id`; then one field per dataset member (SCL name, else `d00`, `d01`, ... with the ASN.1 type in the description); then `stnum_gap`, `sqnum_gap`, `tal_expired` |
+| `<prefix>/<LD>/LLN0/GO/<gcb>` | GOOSE message of that control block (`FULLLD0/LLN0$GO$dcdc` → `IEC-61850/FULLLD0/LLN0/GO/dcdc`) | the IEC 61850-8-1 header, named as on the wire: `appid`, `length`, `reserved1`, `reserved2`, `s_bit`, `gocbRef`, `timeAllowedtoLive`, `datSet`, `goID`, `t`, `t_quality`, `stNum`, `sqNum`, `simulation`, `confRev`, `ndsCom`, `numDatSetEntries`; then `src_mac`, `vlan_id`; then one field per dataset member (SCL name, else `d00`, `d01`, ... with the ASN.1 type in the description); then `stnum_gap`, `sqnum_gap`, `tal_expired`, `lost`, `confrev_mismatch`, `duplicate` |
 | `<prefix>/<name>/goose` | GOOSE frame on that interface | `frame_no`, `iface`, the header above, `src_mac`, `dst_mac`, `vlan_id`, `vlan_pcp`, `malformed` |
 | `<prefix>/<name>/packets`, `stats` | captured frame, capture tick | as the Packet extension |
 
@@ -80,6 +80,11 @@ keeps everything else on the station bus (Sampled Values, IP) out of the trace.
 - a control block without a `goID` is named by its `gocbRef`
 - members are typed from the wire (boolean, bit string, integer, float, UTC time, visible string); an SCL refines the type and names them
 - `stnum_gap`/`sqnum_gap` are per-frame booleans, true when that counter skipped a value since the previous message; `tal_expired` is true when the previous message's `timeAllowedtoLive` had passed
+- a publisher that starts its counts over (`stNum` 1 with `sqNum` 0 or 1) is a restart, with no gap flagged
+- `duplicate` is true on an exact repeat of the previous message (same `stNum` and `sqNum`), as a capture on the publishing host, on a mirror of both directions or on both networks of a redundant pair sees each message twice; a repeat is no `sqnum_gap`
+- a control block silent for twice its last message's `timeAllowedtoLive` gets one row with `lost` true and every member empty, at that deadline; its next message ends the silence. From a file, the row appears when the capture runs past the deadline
+- `confrev_mismatch` is true when the message's `confRev` differs from the SCL file's for that control block, and empty without an SCL that names it
+- messages with `simulation` set are an event of their own, `_sim` after the control block's name, with their own flags, so a test set sending beside its IED reads as two streams
 
 ## Reading an IED over MMS
 
@@ -139,7 +144,7 @@ zelos extensions start zeloscloud.zelos-extension-iec61850 --config '{"servers":
 | `IEC-61850/list_interfaces` | NICs on the machine running the agent |
 | `IEC-61850/check_permissions` | Can we capture? If not, the exact fix |
 | `IEC-61850/list_gocbs` | Every control block seen: goID, gocbRef, datSet, APPID, publisher, stNum/sqNum/confRev, members, alive |
-| `IEC-61850/get_status` | Per-interface capture and decoder counters (drops, malformed, gaps, expired); per MMS server its state, blocks, counts and last error |
+| `IEC-61850/get_status` | Per-interface capture and decoder counters (drops, malformed, gaps, expired, lost, confRev mismatches, duplicates); per MMS server its state, blocks, counts and last error |
 | `IEC-61850/browse` | A server's logical devices, data sets and report control blocks, over MMS. Runs without the extension started |
 | `IEC-61850/convert_pcap` | Convert a pcap to `.trz`, optionally with an SCL. Runs without the extension started |
 | `IEC-61850/demo_capture_path` | Path of the bundled demo capture, for `advanced.replay_pcap`. Runs without the extension started |
