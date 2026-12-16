@@ -46,7 +46,7 @@ dev = [
     "ruff>=0.16.10",
     "jsonschema>=4.0.0",
     # Test server for the MMS tests (Apache-2.0). Tests only: the package never imports it.
-    "open61850==0.9.15",
+    "open61850==0.9.32",
 ]
 
 [build-system]
