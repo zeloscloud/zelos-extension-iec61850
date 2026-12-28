@@ -152,10 +152,12 @@ def test_a_buffered_block_loses_nothing_across_a_dropped_link(tmp_path: Path) ->
     truth = [json.loads(line) for line in truth_path.read_text().splitlines()]
     rows = [r for r in _column(trace, f"{LD}/MMDC1/Watt.mag_f", "reason") if r[1] == 1]
     assert [r[0] for r in rows] == [t["value"] for t in truth]
-    # Rows replayed seconds later still sit where the change happened.
-    assert all(abs(r[2] - t["t_ns"]) < 0.5e9 for r, t in zip(rows, truth, strict=True))
     # The connection is rows too: named after the host, ended in order by the stop.
     states = _column(trace, "127_0_0_1/connection.state", "reason")
+    # This data set has no `t`: a row sits where its report arrived, a replayed one
+    # after the reconnect.
+    assert all(abs(r[2] - t["t_ns"]) < 0.5e9 for r, t in zip(rows[:2], truth, strict=False))
+    assert all(r[2] > states[2][2] for r in rows[3:])
     assert [r[:2] for r in states] == [
         ("connected", None),
         ("lost", "closed"),

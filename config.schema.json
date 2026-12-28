@@ -275,7 +275,7 @@
         "skip_buffered_reports": {
           "type": "boolean",
           "title": "Skip Buffered Reports",
-          "description": "On: at start, each buffered report control block is enabled after the newest entry it holds, so the trace starts at now and the IED keeps its entries. Off: the block is enabled as it is, and what the IED sends from its buffer is recorded where the IED stamped it. After a connection is lost within a run, everything the IED buffered since the last report received is recorded when the connection returns; if the connection drops before any report arrived, recording resumes from where the run started.",
+          "description": "On: at start, each buffered report control block is enabled after the newest entry it holds, so the trace starts at now and the IED keeps its entries. Off: the block is enabled as it is, and what the IED sends from its buffer is recorded too. After a connection is lost within a run, everything the IED buffered since the last report received is recorded when the connection returns; if the connection drops before any report arrived, recording resumes from where the run started.",
           "default": true
         },
         "log_level": {
