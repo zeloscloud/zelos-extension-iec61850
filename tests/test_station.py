@@ -134,10 +134,12 @@ def test_a_block_with_written_settings_gets_its_own_back_at_stop(
 def test_a_buffered_block_starts_at_now_unless_asked_for_what_it_holds(
     server: MmsServer, tmp_path: Path
 ) -> None:
-    """This test server alone starts a block after its newest entry either way.
-    The hook makes it a device that sends a client everything it holds unless
-    the client names the entry to start after."""
+    """A device whose disabled block names its newest entry, and that sends a
+    client everything it holds unless the client names the entry to start after.
+    This test server names the last entry it sent and starts after that one:
+    `run` and the hook make it the device."""
     domain, item = BRCB.split("/")
+    block = server.reports.controls[domain, item]
     named: list[bool] = []
 
     def hook(_connection: object, name: Any, value: Any) -> None:
@@ -145,12 +147,14 @@ def test_a_buffered_block_starts_at_now_unless_asked_for_what_it_holds(
             named.append(True)
         elif name.item == f"{item}$RptEna" and value.value:
             if not named:
-                server.reports.controls[domain, item].set_attr("EntryID", OctetStringData(bytes(8)))
+                block.set_attr("EntryID", OctetStringData(bytes(8)))
             named.clear()
 
     server.write_hooks.insert(0, hook)
 
     def run(name: str, *, skip: bool) -> list[tuple]:
+        newest = block.next_entry - 1 if block.buffer else 0
+        block.set_attr("EntryID", OctetStringData(newest.to_bytes(8, "big")))
         trace = tmp_path / f"{name}.trz"
         with recording(trace, server.port, skip=skip, reports=[BRCB]) as ied:
             wait(lambda: ied.status()["reports"] >= 1)
