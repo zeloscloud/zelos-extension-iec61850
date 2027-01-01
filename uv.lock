@@ -133,11 +133,11 @@ wheels = [
 
 [[package]]
 name = "open61850"
-version = "0.9.33"
+version = "0.9.35"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/da/a0/5691b1bfe9581e94ca52f3bd29719b50f017ea8b9df1bcc9dbdfcedca5ac/open61850-0.9.33.tar.gz", hash = "sha256:4e01a9efe3572bc200e5192f87dabeb6a2481754831ce3fec2e62ad2b6ad345d", size = 279376, upload-time = "2026-12-24T07:29:51.281Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e5/09/0f6d48ab51daa34aaa9036845f14faf015881926edcac8e777d09e17d8eb/open61850-0.9.35.tar.gz", hash = "sha256:6451fa0c9f7cdce1f91dd1952186da54d69d2032e860930696e1921a91aff960", size = 282673, upload-time = "2026-12-26T09:55:36.017Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/71/02/080f28e1b2e252ed500813d0a37ebcb860ee69fc612128da1bc71b680031/open61850-0.9.33-py3-none-any.whl", hash = "sha256:38b09c3a6c1594a5ef2049a5a6f0a3edc8d14e04635eeb3655e3def3fcd99b51", size = 203134, upload-time = "2026-12-24T07:29:47.673Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/b5/2b2a438a4478e788b0112ce9a9248003c8a490f1c92b3472ca5a39b47395/open61850-0.9.35-py3-none-any.whl", hash = "sha256:8d281123880cfeff5a4be204335ce1de12a04e649ce02c1c87e7bdbace7b2f20", size = 204151, upload-time = "2026-12-26T09:55:32.191Z" },
 ]
 
 [[package]]
@@ -587,7 +587,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "jsonschema", specifier = ">=4.0.0" },
-    { name = "open61850", specifier = "==0.9.33" },
+    { name = "open61850", specifier = "==0.9.35" },
     { name = "pre-commit", specifier = ">=4.6.2" },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "ruff", specifier = ">=0.16.10" },
